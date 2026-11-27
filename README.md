@@ -2,7 +2,7 @@
 
 基于 [AutoJS6](https://github.com/SuperMonster003/AutoJs6) 的和平精英全自动掉分脚本。
 
-无需 Root，无需适配机型，V2 现已支持零手工标定与智能航线入海潜水。
+无需 Root 即可使用 V2（零手工标定 + 智能航线入海潜水）；已 Root 设备还可使用 V3 后台虚拟副屏静默挂机版本。
 
 ## V2 智能航线入海潜水版本（推荐）
 
@@ -56,6 +56,39 @@
 2. 打开和平精英并停留在排位大厅界面。
 3. 通过 AutoJS6（或悬浮窗）启动 `easypubgmv2.js` 即可全自动挂机。
    - 首局会在出生岛、上飞机与跳伞阶段自动完成小地图、左摇杆/冲刺锁及视角灵敏度标定并持久化缓存，后续对局直接复用，无需任何人工介入。
+
+## V3 Root 后台虚拟副屏版本（实验性 / 需 Root）
+
+面向已 Root Android 设备的后台静默挂机版本：和平精英运行在独立的不可见虚拟副屏中，主屏可保持正常刷手机、播放音频甚至熄屏锁屏；单文件自包含，100% 脱离电脑独立运行。
+
+### 核心特性
+
+- **后台虚拟副屏与独立显示组**：通过 Root 守护进程创建 `1600×720 @ 320dpi` 拟真外接屏（`HDMI-Display`，具备独立显示组与 `ALWAYS_UNLOCKED`），主屏切应用或锁屏均不影响副屏持续渲染与操作。
+- **零 `MediaProjection` 原始抓帧**：完全移除系统录屏弹窗与 `images.requestScreenCapture()`，由守护进程经 `ImageReader` 直接通过本机 `LocalSocket` 输出无损 `RGBA_8888` 帧并桥接 OpenCV 与 `RapidOCR`。
+- **零闪切 Root 预热与音频隔离**：启动时通过 Root 后台豁免与无界面拉活预热 `RapidOCR`（不再抢占主屏焦点）；自动将游戏 `PLAY_AUDIO` 与 `TAKE_AUDIO_FOCUS` 设为 `ignore`，退出时自动恢复 `default`，不干扰主屏听歌或看视频。
+- **完整复用 V2 视觉与决策算法**：继承全部零手工标定、红白航线 + 指南针对齐 + 72 方向开阔外海射线规划、入水下潜与 4 步极速结算，并针对 `1600×720` 完成全套 CV 比例化与 2× 指南针上采样适配，标定缓存独立隔离存储。
+- **单文件自包含、脱离电脑**：[easypubgmv3.js](easypubgmv3.js) 内嵌已编译的守护进程 `v3_daemon.dex` 与 ARM64 `uinput_touch` 二进制，启动时自动校验 SHA-256 并释放至 `/data/local/tmp/easy_pubgm_v3/`，退出或中断时自动销毁虚拟屏、释放虚拟触摸并恢复音频（底层源码位于 [v3-helper/](v3-helper/)，可自行用 `v3-helper/build.sh` 重新编译）。
+
+### 触控后端一行切换
+
+脚本顶部 `V3_CONFIG.TOUCH_BACKEND` 支持三种跨屏触控后端，改一行即可切换：
+
+- `'a11y'`（默认）：调用 AutoJS6 原生无障碍跨屏定向手势（`GestureDescription.Builder.setDisplayId`），触控特征与 V2 同级，且**完全不创建 `/dev/uinput` 虚拟设备**，适合先用小号平稳灰度。
+- `'uinput'`：在启动游戏前预挂载内核 `/dev/uinput` 硬件虚拟触屏（`HDMI-Touchscreen`），支持**真持续按住左摇杆**与多点并发，且运行期**可关闭 AutoJS6 无障碍服务**。
+- `'inject'`：`IInputManager.injectInputEvent` 跨屏注入兜底，无需开启无障碍服务。
+
+其他常用开关同样位于 `V3_CONFIG`：`VD_WIDTH / VD_HEIGHT / VD_DPI / VD_FPS`（虚拟副屏规格）、`MUTE_GAME_AUDIO`（游戏静音隔离，默认 `true`）、`LAUNCH_GAME_IN_VD`（就绪后自动在副屏启动游戏，默认 `true`）、`SHOW_FLOATY`（主屏悬浮窗开关，默认 `false` 保持主屏零干扰）。
+
+### 使用方法
+
+1. 准备环境：已 Root（KernelSU / Magisk）的 Android 11+ 设备，安装 AutoJS6 `6.8.0` 及 `RapidOCR`、`OpenCV` 两个官方插件，并授予 AutoJS6 Root 权限（默认 `'a11y'` 模式还需开启无障碍服务；切换 `'uinput'` 后可关闭无障碍）。
+2. 将单个文件 [easypubgmv3.js](easypubgmv3.js) 复制到手机 AutoJS6 脚本目录（默认 `/storage/emulated/0/Documents/脚本`），无需连接电脑。
+3. 按需修改文件顶部 `V3_CONFIG`，在 AutoJS6 中直接启动即可全自动在后台副屏挂机。
+
+### 风控与使用提示
+
+- V3 依赖 Root 权限与系统虚拟显示接口，不同系统与游戏版本对虚拟外接屏或内核输入设备的检测策略可能随更新变化。
+- 建议先使用小号在默认 `TOUCH_BACKEND: 'a11y'` 模式下进行验证，确认稳定后再按需切换至 `'uinput'` 模式体验免无障碍与持续按住。
 
 ## V1 跳伞后大退版本
 
