@@ -25,7 +25,11 @@ var CONFIG = {
     SWIPE_SPEED_PX_PER_MS: 1.2,
     DEFAULT_PX_PER_DEG_RATIO: 0.00144, // 3200 宽约 4.61 px/deg
     SPRINT_CYCLE_MS: 3200,
-    INIT_STARTUP_GRACE_MS: 800
+    INIT_STARTUP_GRACE_MS: 800,
+    SPAWN_EMOTE_ENABLED: true,
+    SPAWN_EMOTE_NAME: '打歌舞',
+    SPAWN_EMOTE_KEYWORDS: '打歌舞|打歌',
+    SPAWN_EMOTE_MAX_ATTEMPTS: 2
 };
 
 var STATE = {
@@ -253,6 +257,7 @@ function loadCalib() {
             minimap: CALIB.minimap ? true : false,
             fullMap: CALIB.fullMap ? true : false,
             joystick: CALIB.joystick ? true : false,
+            emoteBtn: CALIB.emoteBtn ? true : false,
             leaveBtn: CALIB.leaveBtn ? true : false,
             camera: CALIB.camera ? CALIB.camera : null
         }));
@@ -264,6 +269,7 @@ function loadCalib() {
             minimap: null,
             fullMap: null,
             joystick: null,
+            emoteBtn: null,
             leaveBtn: null,
             diveBtn: null,
             camera: {
@@ -1558,6 +1564,290 @@ function turnToHeading(targetDeg, opts) {
 }
 
 // ============================================================================
+// 7.4 出生岛表情轮盘自动点击跳舞
+// ============================================================================
+function resolveMinimapLeftX(img) {
+    if (CALIB && CALIB.minimap && typeof CALIB.minimap.nx === 'number') {
+        var nw = (typeof CALIB.minimap.nw === 'number') ? CALIB.minimap.nw : 0.083;
+        return Math.round((CALIB.minimap.nx - nw * 0.5) * img.width);
+    }
+    var mmCands = detectMinimapCandidates(img);
+    if (mmCands && mmCands.length > 0 && mmCands[0].bbox) {
+        return mmCands[0].bbox[0];
+    }
+    return Math.round(img.width * 0.716);
+}
+
+function detectEmoteButtonCandidates(img) {
+    var W = img.width;
+    var H = img.height;
+    var scale = CONFIG.HUD_SCAN_H / H;
+    var sh = CONFIG.HUD_SCAN_H;
+    var minimapLeftX = resolveMinimapLeftX(img);
+
+    var rx0 = (minimapLeftX >= W * 0.48)
+        ? Math.max(Math.round(W * 0.42), minimapLeftX - Math.round(W * 0.22))
+        : Math.round(W * 0.45);
+    var rx1 = (minimapLeftX >= W * 0.48)
+        ? Math.max(rx0 + 20, minimapLeftX - Math.round(W * 0.02))
+        : Math.round(W * 0.70);
+    var ry0 = Math.round(H * 0.02);
+    var ry1 = Math.round(H * 0.17);
+    var rw = Math.max(16, rx1 - rx0);
+    var rh = Math.max(16, ry1 - ry0);
+
+    var srw = Math.max(8, Math.round(rw * scale));
+    var srh = Math.max(8, Math.round(rh * scale));
+
+    var sub = null;
+    var small = new CV.Mat();
+    var bgr = new CV.Mat();
+    var gray = new CV.Mat();
+    var enh = new CV.Mat();
+    var blur = new CV.Mat();
+    var circles = new CV.Mat();
+    var scored = [];
+
+    try {
+        sub = img.mat.submat(new CV.Rect(rx0, ry0, rw, rh));
+        CV.Imgproc.resize(sub, small, new CV.Size(srw, srh), 0, 0, CV.Imgproc.INTER_AREA);
+        cvtSourceMatToBgr(small, bgr);
+        CV.Imgproc.cvtColor(bgr, gray, CV.Imgproc.COLOR_BGR2GRAY);
+        var clahe = CV.Imgproc.createCLAHE(2.5, new CV.Size(4, 4));
+        clahe.apply(gray, enh);
+        CV.Imgproc.GaussianBlur(enh, blur, new CV.Size(3, 3), 0.8);
+
+        var minR = Math.max(6, Math.round(sh * 0.022));
+        var maxR = Math.max(minR + 3, Math.round(sh * 0.042));
+        var minDist = Math.max(10, Math.round(sh * 0.05));
+        CV.Imgproc.HoughCircles(blur, circles, CV.Imgproc.HOUGH_GRADIENT, 1.2, minDist, 50.0, 13.0, minR, maxR);
+
+        var nPix = srw * srh;
+        var grayBytes = allocJavaArray(java.lang.Byte.TYPE, nPix);
+        gray.get(0, 0, grayBytes);
+
+        var minGapFromMinimap = W * 0.060;
+        var numC = circles.cols();
+        for (var i = 0; i < numC; i++) {
+            var v = circles.get(0, i);
+            if (!v || v.length < 3) continue;
+            var sx = v[0];
+            var sy = v[1];
+            var sr = v[2];
+            var fx = rx0 + sx / scale;
+            var fy = ry0 + sy / scale;
+            var fr = sr / scale;
+            if (minimapLeftX >= W * 0.48 && (minimapLeftX - fx) < minGapFromMinimap) {
+                continue;
+            }
+
+            var ix = Math.round(sx);
+            var iy = Math.round(sy);
+            var ir = Math.max(4, Math.round(sr));
+            var xa = Math.max(0, ix - ir);
+            var xb = Math.min(srw - 1, ix + ir);
+            var ya = Math.max(0, iy - ir);
+            var yb = Math.min(srh - 1, iy + ir);
+            var pw = xb - xa + 1;
+            if (pw < 4 || yb < ya) continue;
+
+            var half = Math.floor(pw / 2);
+            var symSum = 0.0;
+            var symCnt = 0;
+            var innerSum = 0.0;
+            var innerCnt = 0;
+            var outerSum = 0.0;
+            var outerCnt = 0;
+            var rInner2 = (0.65 * ir) * (0.65 * ir);
+            var rOuter2 = (1.05 * ir) * (1.05 * ir);
+
+            for (var py = ya; py <= yb; py++) {
+                var rowOff = py * srw;
+                var dy = py - iy;
+                for (var dxOff = 0; dxOff < half; dxOff++) {
+                    var lv = grayBytes[rowOff + xa + dxOff] & 0xFF;
+                    var rv = grayBytes[rowOff + xb - dxOff] & 0xFF;
+                    symSum += Math.abs(lv - rv);
+                    symCnt++;
+                }
+                for (var px = xa; px <= xb; px++) {
+                    var dx = px - ix;
+                    var d2 = dx * dx + dy * dy;
+                    var gv = grayBytes[rowOff + px] & 0xFF;
+                    if (d2 <= rInner2) {
+                        innerSum += gv;
+                        innerCnt++;
+                    } else if (d2 <= rOuter2) {
+                        outerSum += gv;
+                        outerCnt++;
+                    }
+                }
+            }
+
+            var symScore = symCnt > 0 ? Math.max(0.0, 1.0 - (symSum / symCnt) / 45.0) : 0.5;
+            var innerMean = innerCnt > 0 ? (innerSum / innerCnt) : 0.0;
+            var outerMean = outerCnt > 0 ? (outerSum / outerCnt) : 0.0;
+            var centerContrast = Math.max(0.0, (innerMean - outerMean) / 25.0);
+            var rErr = Math.abs(fr / H - 0.031) / 0.010;
+            var yErr = Math.abs(fy / H - 0.085) / 0.045;
+            var score = symScore * 2.2 + Math.min(centerContrast, 1.5) - rErr * 0.9 - yErr * 1.2;
+
+            scored.push({
+                x: Math.round(fx),
+                y: Math.round(fy),
+                score: score,
+                source: 'cv'
+            });
+        }
+    } finally {
+        releaseMats([circles, blur, enh, gray, bgr, small, sub]);
+    }
+
+    scored.sort(function (a, b) { return b.score - a.score; });
+
+    var dedup = [];
+    var dedupR = W * 0.03;
+    var addUnique = function (px, py, src) {
+        var rx = clamp(Math.round(px), 10, W - 10);
+        var ry = clamp(Math.round(py), 10, H - 10);
+        for (var k = 0; k < dedup.length; k++) {
+            if (hypot2(rx - dedup[k].x, ry - dedup[k].y) < dedupR) return;
+        }
+        dedup.push({ x: rx, y: ry, source: src, fromCache: false });
+    };
+
+    for (var j = 0; j < Math.min(2, scored.length); j++) {
+        addUnique(scored[j].x, scored[j].y, scored[j].source);
+    }
+    if (minimapLeftX >= W * 0.48) {
+        addUnique(minimapLeftX - W * 0.110, H * 0.085, 'minimap_rel');
+    }
+    addUnique(W * 0.606, H * 0.085, 'default_norm');
+    return dedup;
+}
+
+function closeSettingsIfOpened(img) {
+    if (!img) return false;
+    var topRes = detectText(img, { region: normRegion(0.04, 0.02, 0.94, 0.22), maxSideLen: 640 });
+    if (!findMatch(topRes, '高频设置|辅助瞄准|云端方案管理|基础设置|操作设置|画面设置|灵敏度设置')) {
+        return false;
+    }
+    log('[EMOTE] detected settings page accidentally opened, closing via top-right X');
+    clickNormalized(0.946, 0.052, { maxOffset: 5, clickTime: 65 });
+    sleep(320);
+    return true;
+}
+
+function closeEmoteWheelIfOpen(emotePt) {
+    var pt = emotePt || { x: Math.round(SCREEN.W * 0.606), y: Math.round(SCREEN.H * 0.085) };
+    clickPoint(pt.x, pt.y, { maxOffset: 4, clickTime: 65 });
+    sleep(280);
+}
+
+function triggerSpawnEmoteDance() {
+    if (!CONFIG.SPAWN_EMOTE_ENABLED) return 'DISABLED';
+
+    var tlRoi = normRegion(0.0, 0.0, 0.34, 0.30);
+    var wheelRoi = normRegion(0.30, 0.03, 0.42, 0.90);
+    var cands = [];
+    var dedupR = SCREEN.W * 0.025;
+
+    if (CALIB && CALIB.emoteBtn) {
+        cands.push({
+            x: Math.round(SCREEN.W * CALIB.emoteBtn.nx),
+            y: Math.round(SCREEN.H * CALIB.emoteBtn.ny),
+            source: 'cache',
+            fromCache: true
+        });
+    }
+
+    var initImg = safeCapture();
+    if (!initImg) return 'RETRY';
+    try {
+        var initTl = detectText(initImg, { region: tlRoi, tier: 'fast' });
+        if (findMatch(initTl, '剩余|舱内')) {
+            return 'ON_PLANE';
+        }
+        var detected = detectEmoteButtonCandidates(initImg);
+        for (var i = 0; i < detected.length; i++) {
+            var d = detected[i];
+            var dup = false;
+            for (var k = 0; k < cands.length; k++) {
+                if (hypot2(d.x - cands[k].x, d.y - cands[k].y) < dedupR) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) cands.push(d);
+        }
+    } finally {
+        safeRecycle(initImg);
+    }
+
+    var maxTry = Math.min(3, cands.length);
+    for (var ci = 0; ci < maxTry; ci++) {
+        if (RUNTIME.exiting) return 'RETRY';
+        var cand = cands[ci];
+        clickPoint(cand.x, cand.y, { maxOffset: 4, clickTime: 65 });
+        sleep(420);
+
+        var checkImg = safeCapture();
+        if (!checkImg) continue;
+        try {
+            var tlRes = detectText(checkImg, { region: tlRoi, tier: 'fast' });
+            if (findMatch(tlRes, '剩余|舱内')) {
+                return 'ON_PLANE';
+            }
+            if (closeSettingsIfOpened(checkImg)) {
+                if (cand.fromCache) {
+                    CALIB.emoteBtn = null;
+                    saveCalib();
+                }
+                continue;
+            }
+
+            var wheelRes = detectText(checkImg, { region: wheelRoi, maxSideLen: 960 });
+            var targetMatch = findMatch(wheelRes, CONFIG.SPAWN_EMOTE_KEYWORDS);
+            if (targetMatch && targetMatch.bounds) {
+                CALIB.emoteBtn = {
+                    nx: clamp(cand.x / SCREEN.W, 0.35, 0.80),
+                    ny: clamp(cand.y / SCREEN.H, 0.02, 0.25)
+                };
+                saveCalib();
+                clickMatch(targetMatch, { maxOffset: 4, clickTime: 65 });
+                sleep(320);
+                tip('出生岛跳舞: ' + CONFIG.SPAWN_EMOTE_NAME);
+                log('[EMOTE] triggered ' + targetMatch.label + ' via ' + cand.source +
+                    ' norm=(' + CALIB.emoteBtn.nx.toFixed(3) + ',' + CALIB.emoteBtn.ny.toFixed(3) + ')');
+                return 'DANCING';
+            }
+
+            if (findMatch(wheelRes, '拍摄模式|喷漆|动作')) {
+                CALIB.emoteBtn = {
+                    nx: clamp(cand.x / SCREEN.W, 0.35, 0.80),
+                    ny: clamp(cand.y / SCREEN.H, 0.02, 0.25)
+                };
+                saveCalib();
+                closeEmoteWheelIfOpen(cand);
+                log('[EMOTE] wheel opened via ' + cand.source + ' but target not found: ' + CONFIG.SPAWN_EMOTE_NAME);
+                return 'NOT_FOUND';
+            }
+
+            if (cand.fromCache) {
+                log('[EMOTE] cached emoteBtn missed, clearing and trying CV candidates');
+                CALIB.emoteBtn = null;
+                saveCalib();
+            }
+        } finally {
+            safeRecycle(checkImg);
+        }
+    }
+
+    log('[EMOTE] emote wheel did not open after ' + maxTry + ' candidates');
+    return 'RETRY';
+}
+
+// ============================================================================
 // 8. 痛点 2：大地图红白航线 + 黄色 1 号飞机 + 深海 distanceTransform 最短入水决策
 // ============================================================================
 function extractMapMat320(img, roi) {
@@ -2724,10 +3014,33 @@ function handleSpawnIsland() {
         calibrateJoystickOnSpawn();
     }
 
+    var emoteAttempts = 0;
+    var emoteDone = !CONFIG.SPAWN_EMOTE_ENABLED;
+    if (!emoteDone) {
+        emoteAttempts++;
+        var emoteStatus = triggerSpawnEmoteDance();
+        if (emoteStatus === 'ON_PLANE') {
+            return STATE.ON_PLANE;
+        }
+        if (emoteStatus === 'DANCING' || emoteStatus === 'NOT_FOUND' || emoteStatus === 'DISABLED') {
+            emoteDone = true;
+        }
+    }
+
     while (!RUNTIME.exiting) {
         if (nowMs() - enterAt > 120000) {
             log('[WARN] spawn island timeout -> DETECT');
             return STATE.DETECT;
+        }
+        if (!emoteDone && emoteAttempts < CONFIG.SPAWN_EMOTE_MAX_ATTEMPTS && (nowMs() - enterAt < 45000)) {
+            emoteAttempts++;
+            var retryStatus = triggerSpawnEmoteDance();
+            if (retryStatus === 'ON_PLANE') {
+                return STATE.ON_PLANE;
+            }
+            if (retryStatus === 'DANCING' || retryStatus === 'NOT_FOUND' || retryStatus === 'DISABLED') {
+                emoteDone = true;
+            }
         }
         var img = safeCapture();
         if (!img) {
