@@ -2688,13 +2688,12 @@ function segmentDeepWater(mapBgr320, erodeRadius) {
         hsv.get(0, 0, hsvBytes);
 
         var bw = Math.max(8, Math.floor(S * 0.05));
-        var yLim = Math.floor(S * 0.88);
         var bH = [], bS = [], bV = [];
-        for (var y = 0; y < yLim; y++) {
-            var isTop = (y < bw);
+        for (var y = 0; y < S; y++) {
+            var isTopOrBot = (y < bw) || (y >= S - bw);
             var rowOff = y * S;
             for (var x = 0; x < S; x++) {
-                if (!isTop && x >= bw && x < S - bw) continue;
+                if (!isTopOrBot && x >= bw && x < S - bw) continue;
                 var o = (rowOff + x) * 3;
                 var hv = hsvBytes[o] & 0xFF;
                 var sv = hsvBytes[o + 1] & 0xFF;
@@ -2721,9 +2720,6 @@ function segmentDeepWater(mapBgr320, erodeRadius) {
         }
 
         CV.Core.inRange(hsv, new CV.Scalar(loH, loS, loV), new CV.Scalar(hiH, hiS, hiV), rawWater);
-
-        var botBarY = Math.floor(S * 0.88);
-        maskOutMapUiOverlays(rawWater);
 
         kClose = CV.Imgproc.getStructuringElement(CV.Imgproc.MORPH_ELLIPSE, new CV.Size(7, 7));
         kOpen = CV.Imgproc.getStructuringElement(CV.Imgproc.MORPH_ELLIPSE, new CV.Size(9, 9));
@@ -2753,7 +2749,7 @@ function segmentDeepWater(mapBgr320, erodeRadius) {
                     largestArea = area;
                     largestId = i;
                 }
-                var touchesBorder = (lx <= 3) || (ly <= 3) || (lx + lw >= S - 3) || (ly + lh >= botBarY - 3);
+                var touchesBorder = (lx <= 3) || (ly <= 3) || (lx + lw >= S - 3) || (ly + lh >= S - 3);
                 if (area >= minArea && touchesBorder) {
                     keepIds[i] = true;
                     outerFound = true;
@@ -2895,6 +2891,7 @@ function detectFlightLineAndPlane(mapBgr320) {
     var red1 = new CV.Mat();
     var red2 = new CV.Mat();
     var redMask = new CV.Mat();
+    var redRaw = new CV.Mat();
     var whiteMask = new CV.Mat();
     var rwMask = new CV.Mat();
     var lineWhite = new CV.Mat();
@@ -2907,6 +2904,7 @@ function detectFlightLineAndPlane(mapBgr320) {
         CV.Core.inRange(hsv, new CV.Scalar(0, 75, 75), new CV.Scalar(12, 255, 255), red1);
         CV.Core.inRange(hsv, new CV.Scalar(166, 75, 75), new CV.Scalar(179, 255, 255), red2);
         CV.Core.bitwise_or(red1, red2, redMask);
+        redMask.copyTo(redRaw);
         maskOutMapUiOverlays(redMask);
 
         CV.Core.inRange(hsv, new CV.Scalar(0, 0, 200), new CV.Scalar(180, 50, 255), whiteMask);
@@ -3031,8 +3029,15 @@ function detectFlightLineAndPlane(mapBgr320) {
         var planePt = findYellowPlaneInCorridor(hsv, edgeA, edgeB, S);
 
         CV.Core.inRange(hsv, new CV.Scalar(0, 0, 165), new CV.Scalar(180, 60, 255), lineWhite);
-        maskOutMapUiOverlays(lineWhite);
-        CV.Core.bitwise_or(redMask, lineWhite, allRwMask);
+        var endMaskY = Math.floor(S * 0.945);
+        var endMaskRect = new CV.Rect(0, endMaskY, S, S - endMaskY);
+        var lwBotSub = lineWhite.submat(endMaskRect);
+        lwBotSub.setTo(new CV.Scalar(0));
+        lwBotSub.release();
+        var rrBotSub = redRaw.submat(endMaskRect);
+        rrBotSub.setTo(new CV.Scalar(0));
+        rrBotSub.release();
+        CV.Core.bitwise_or(redRaw, lineWhite, allRwMask);
 
         var allPts = extractMaskPoints(allRwMask);
         var projs = [];
@@ -3119,7 +3124,7 @@ function detectFlightLineAndPlane(mapBgr320) {
             redPx: redCount
         };
     } finally {
-        releaseMats([linesMat, allRwMask, lineWhite, rwMask, whiteMask, redMask, red2, red1, hsv]);
+        releaseMats([linesMat, allRwMask, lineWhite, rwMask, whiteMask, redRaw, redMask, red2, red1, hsv]);
     }
 }
 
@@ -3135,7 +3140,6 @@ var OPEN_SEA_RAY_DY = [];
 })();
 
 function findBestOpenSeaRay(waterBytes, S, x0, y0) {
-    var botLim = Math.floor(S * 0.88) - 7;
     var step = 1.5;
     var valid = new Array(OPEN_SEA_RAY_COUNT);
     var clearD = new Array(OPEN_SEA_RAY_COUNT);
@@ -3160,7 +3164,6 @@ function findBestOpenSeaRay(waterBytes, S, x0, y0) {
             var ix = Math.round(x0 + dx * d);
             var iy = Math.round(y0 + dy * d);
             if (ix < 0 || ix >= S || iy < 0 || iy >= S) break;
-            if (iy >= botLim && (y0 < botLim || dy >= 0)) break;
             var isWater = (waterBytes[iy * S + ix] !== 0);
             dEnd = d;
             lastWater = isWater;
@@ -3948,11 +3951,12 @@ function handleOnPlane() {
 
     markPhase('PLANE_WAIT');
     tip(plan ? ('等待离开 -> ' + Math.round(plan.targetHeadingDeg) + '°') : '等待离开');
-    var hardCap = nowMs() + 62000;
+    var hardCap = nowMs() + 75000;
     var firstLeaveAt = 0;
+    var vPlane = (plan && plan.vPlane > 0) ? plan.vPlane : 4.5;
     var waitDist = !hadLeaveBeforeMap ? (plan ? plan.sStar : 0) : (plan ? Math.max(0, plan.sStar - (plan.sNow || 0)) : 0);
-    var waitAfterLeaveMs = (plan && plan.sStar > 20.0)
-        ? Math.min(32000, Math.round((waitDist / 4.5) * 1000))
+    var waitAfterLeaveMs = (plan && waitDist > 6.0)
+        ? Math.min(62000, Math.round((waitDist / vPlane) * 1000))
         : 0;
     var airborneStreak = 0;
     var pollIdx = 0;
@@ -3971,6 +3975,7 @@ function handleOnPlane() {
                 airborneStreak = 0;
                 if (firstLeaveAt === 0) {
                     firstLeaveAt = nowMs();
+                    hardCap = Math.max(hardCap, firstLeaveAt + waitAfterLeaveMs + 12000);
                     if (waitAfterLeaveMs > 0) {
                         log('[PLANE] LEAVE appeared at pStart, waiting ' + (waitAfterLeaveMs / 1000.0).toFixed(1) +
                             's for sStar=' + plan.sStar.toFixed(1));
