@@ -29,9 +29,11 @@ var CONFIG = {
     SPAWN_EMOTE_ENABLED: true,
     SPAWN_EMOTE_NAME: '打歌舞',
     SPAWN_EMOTE_KEYWORDS: '打歌舞|打歌',
-    SPAWN_EMOTE_MAX_ATTEMPTS: 2,
+    SPAWN_EMOTE_MAX_ATTEMPTS: 4,
+    SPAWN_EMOTE_INIT_DELAY_MS: 3000,
+    SPAWN_EMOTE_RETRY_INTERVAL_MS: 4000,
     SPAWN_EMOTE_TOP_SLOT_FALLBACK: true,
-    SPAWN_EMOTE_FALLBACK_NY: 0.215
+    SPAWN_EMOTE_FALLBACK_NY: 0.160
 };
 
 var STATE = {
@@ -1748,6 +1750,31 @@ function closeEmoteWheelIfOpen(emotePt) {
     sleep(280);
 }
 
+function sanitizeTopSlotPoint(nx, ny) {
+    if (nx >= 0.40 && nx <= 0.60 && ny >= 0.19 && ny <= 0.29) {
+        return { nx: nx, ny: CONFIG.SPAWN_EMOTE_FALLBACK_NY };
+    }
+    return { nx: nx, ny: ny };
+}
+
+function verifyWheelClosedAfterClick(tlRoi) {
+    var afterImg = safeCapture();
+    if (!afterImg) return 'OPEN';
+    try {
+        var afterTl = detectText(afterImg, { region: tlRoi, tier: 'fast' });
+        if (findMatch(afterTl, '剩余|舱内')) {
+            return 'ON_PLANE';
+        }
+        var tabRes = detectText(afterImg, {
+            region: normRegion(0.36, 0.02, 0.32, 0.14),
+            maxSideLen: 640
+        });
+        return findMatch(tabRes, '动作|喷漆') ? 'OPEN' : 'CLOSED';
+    } finally {
+        safeRecycle(afterImg);
+    }
+}
+
 function triggerSpawnEmoteDance() {
     if (!CONFIG.SPAWN_EMOTE_ENABLED) return 'DISABLED';
 
@@ -1814,21 +1841,28 @@ function triggerSpawnEmoteDance() {
             var targetMatch = findMatch(wheelRes, CONFIG.SPAWN_EMOTE_KEYWORDS);
             if (targetMatch && targetMatch.bounds) {
                 var tb = targetMatch.bounds;
+                var rawNx = clamp(((tb.left + tb.right) * 0.5) / SCREEN.W, 0.25, 0.75);
+                var rawNy = clamp(((tb.top + tb.bottom) * 0.5) / SCREEN.H, 0.12, 0.90);
+                var safeTarget = sanitizeTopSlotPoint(rawNx, rawNy);
                 CALIB.emoteBtn = {
                     nx: clamp(cand.x / SCREEN.W, 0.35, 0.80),
                     ny: clamp(cand.y / SCREEN.H, 0.02, 0.25)
                 };
                 CALIB.emoteTarget = {
                     name: CONFIG.SPAWN_EMOTE_NAME,
-                    nx: clamp(((tb.left + tb.right) * 0.5) / SCREEN.W, 0.25, 0.75),
-                    ny: clamp(((tb.top + tb.bottom) * 0.5) / SCREEN.H, 0.12, 0.90)
+                    nx: safeTarget.nx,
+                    ny: safeTarget.ny
                 };
                 saveCalib();
-                clickMatch(targetMatch, { maxOffset: 4, clickTime: 65 });
+                clickPoint(Math.round(SCREEN.W * safeTarget.nx), Math.round(SCREEN.H * safeTarget.ny), {
+                    maxOffset: 4,
+                    clickTime: 65
+                });
                 sleep(320);
                 tip('出生岛跳舞: ' + CONFIG.SPAWN_EMOTE_NAME);
                 log('[EMOTE] triggered ' + targetMatch.label + ' via ' + cand.source +
-                    ' norm=(' + CALIB.emoteBtn.nx.toFixed(3) + ',' + CALIB.emoteBtn.ny.toFixed(3) + ')');
+                    ' norm=(' + CALIB.emoteBtn.nx.toFixed(3) + ',' + CALIB.emoteBtn.ny.toFixed(3) +
+                    ') target=(' + safeTarget.nx.toFixed(3) + ',' + safeTarget.ny.toFixed(3) + ')');
                 return 'DANCING';
             }
 
@@ -1839,60 +1873,58 @@ function triggerSpawnEmoteDance() {
                 };
                 saveCalib();
 
-                var fbPt = null;
+                var photoMatch = findMatch(wheelRes, '拍摄模式');
+                var wheelCx = (photoMatch && photoMatch.bounds)
+                    ? Math.round((photoMatch.bounds.left + photoMatch.bounds.right) * 0.5)
+                    : Math.round(SCREEN.W * 0.50);
+                var tabMatch = findMatch(wheelRes, '喷漆') || findMatch(wheelRes, '动作');
+                var tabBottom = (tabMatch && tabMatch.bounds) ? tabMatch.bounds.bottom : 0;
+
+                var fbAttempts = [];
                 if (CALIB.emoteTarget && CALIB.emoteTarget.name === CONFIG.SPAWN_EMOTE_NAME) {
-                    fbPt = {
-                        x: Math.round(SCREEN.W * CALIB.emoteTarget.nx),
-                        y: Math.round(SCREEN.H * CALIB.emoteTarget.ny),
+                    var safeCached = sanitizeTopSlotPoint(CALIB.emoteTarget.nx, CALIB.emoteTarget.ny);
+                    fbAttempts.push({
+                        x: Math.round(SCREEN.W * safeCached.nx),
+                        y: Math.round(SCREEN.H * safeCached.ny),
                         mode: 'target_cache'
-                    };
+                    });
                 } else if (CONFIG.SPAWN_EMOTE_TOP_SLOT_FALLBACK) {
-                    var photoMatch = findMatch(wheelRes, '拍摄模式');
-                    var wheelCx = (photoMatch && photoMatch.bounds)
-                        ? Math.round((photoMatch.bounds.left + photoMatch.bounds.right) * 0.5)
-                        : Math.round(SCREEN.W * 0.50);
-                    var tabMatch = findMatch(wheelRes, '喷漆') || findMatch(wheelRes, '动作');
-                    var tabBottom = (tabMatch && tabMatch.bounds) ? tabMatch.bounds.bottom : 0;
-                    var wheelTopY = Math.max(
-                        tabBottom + Math.round(SCREEN.H * 0.06),
+                    var topSafeY = Math.max(
+                        tabBottom + Math.round(SCREEN.H * 0.045),
                         Math.round(SCREEN.H * CONFIG.SPAWN_EMOTE_FALLBACK_NY)
                     );
-                    fbPt = { x: wheelCx, y: wheelTopY, mode: 'top_slot_geom' };
+                    fbAttempts.push({ x: wheelCx, y: topSafeY, mode: 'top_slot_geom' });
                 }
 
-                if (fbPt) {
-                    clickPoint(fbPt.x, fbPt.y, { maxOffset: 5, clickTime: 65 });
-                    sleep(350);
-                    var afterFbImg = safeCapture();
-                    if (afterFbImg) {
-                        try {
-                            var afterTl = detectText(afterFbImg, { region: tlRoi, tier: 'fast' });
-                            if (findMatch(afterTl, '剩余|舱内')) {
-                                return 'ON_PLANE';
-                            }
-                            var tabRes = detectText(afterFbImg, {
-                                region: normRegion(0.36, 0.02, 0.32, 0.14),
-                                maxSideLen: 640
-                            });
-                            if (!findMatch(tabRes, '动作|喷漆')) {
-                                tip('出生岛跳舞: ' + CONFIG.SPAWN_EMOTE_NAME);
-                                log('[EMOTE] triggered ' + CONFIG.SPAWN_EMOTE_NAME + ' via ' + cand.source +
-                                    ' fallback(' + fbPt.mode + ')');
-                                return 'DANCING';
-                            }
-                        } finally {
-                            safeRecycle(afterFbImg);
-                        }
+                if (CONFIG.SPAWN_EMOTE_TOP_SLOT_FALLBACK) {
+                    var upperGapY = Math.max(
+                        tabBottom + Math.round(SCREEN.H * 0.015),
+                        Math.round(SCREEN.H * 0.133)
+                    );
+                    if (fbAttempts.length === 0 || Math.abs(upperGapY - fbAttempts[0].y) > SCREEN.H * 0.015) {
+                        fbAttempts.push({ x: wheelCx, y: upperGapY, mode: 'top_slot_upper' });
                     }
-                    if (fbPt.mode === 'target_cache') {
-                        CALIB.emoteTarget = null;
-                        saveCalib();
+                }
+
+                for (var fi = 0; fi < fbAttempts.length; fi++) {
+                    var fb = fbAttempts[fi];
+                    clickPoint(fb.x, fb.y, { maxOffset: 4, clickTime: 65 });
+                    sleep(350);
+                    var closeStatus = verifyWheelClosedAfterClick(tlRoi);
+                    if (closeStatus === 'ON_PLANE') {
+                        return 'ON_PLANE';
+                    }
+                    if (closeStatus === 'CLOSED') {
+                        tip('出生岛跳舞: ' + CONFIG.SPAWN_EMOTE_NAME);
+                        log('[EMOTE] triggered ' + CONFIG.SPAWN_EMOTE_NAME + ' via ' + cand.source +
+                            ' fallback(' + fb.mode + ', ny=' + (fb.y / SCREEN.H).toFixed(3) + ')');
+                        return 'DANCING';
                     }
                 }
 
                 closeEmoteWheelIfOpen(cand);
-                log('[EMOTE] wheel opened via ' + cand.source + ' but target not found: ' + CONFIG.SPAWN_EMOTE_NAME);
-                return 'NOT_FOUND';
+                log('[EMOTE] wheel opened via ' + cand.source + ' but slots not ready / target missing, will retry');
+                return 'EMPTY';
             }
 
             if (cand.fromCache) {
@@ -3077,32 +3109,13 @@ function handleSpawnIsland() {
     }
 
     var emoteAttempts = 0;
+    var lastEmoteTryAt = 0;
     var emoteDone = !CONFIG.SPAWN_EMOTE_ENABLED;
-    if (!emoteDone) {
-        emoteAttempts++;
-        var emoteStatus = triggerSpawnEmoteDance();
-        if (emoteStatus === 'ON_PLANE') {
-            return STATE.ON_PLANE;
-        }
-        if (emoteStatus === 'DANCING' || emoteStatus === 'NOT_FOUND' || emoteStatus === 'DISABLED') {
-            emoteDone = true;
-        }
-    }
 
     while (!RUNTIME.exiting) {
         if (nowMs() - enterAt > 120000) {
             log('[WARN] spawn island timeout -> DETECT');
             return STATE.DETECT;
-        }
-        if (!emoteDone && emoteAttempts < CONFIG.SPAWN_EMOTE_MAX_ATTEMPTS && (nowMs() - enterAt < 45000)) {
-            emoteAttempts++;
-            var retryStatus = triggerSpawnEmoteDance();
-            if (retryStatus === 'ON_PLANE') {
-                return STATE.ON_PLANE;
-            }
-            if (retryStatus === 'DANCING' || retryStatus === 'NOT_FOUND' || retryStatus === 'DISABLED') {
-                emoteDone = true;
-            }
         }
         var img = safeCapture();
         if (!img) {
@@ -3127,6 +3140,24 @@ function handleSpawnIsland() {
         }
 
         if (nextState) return nextState;
+
+        var sinceEnter = nowMs() - enterAt;
+        if (!emoteDone &&
+            emoteAttempts < CONFIG.SPAWN_EMOTE_MAX_ATTEMPTS &&
+            sinceEnter >= CONFIG.SPAWN_EMOTE_INIT_DELAY_MS &&
+            sinceEnter < 40000 &&
+            (lastEmoteTryAt === 0 || nowMs() - lastEmoteTryAt >= CONFIG.SPAWN_EMOTE_RETRY_INTERVAL_MS)) {
+            emoteAttempts++;
+            lastEmoteTryAt = nowMs();
+            var emoteStatus = triggerSpawnEmoteDance();
+            if (emoteStatus === 'ON_PLANE') {
+                return STATE.ON_PLANE;
+            }
+            if (emoteStatus === 'DANCING' || emoteStatus === 'DISABLED') {
+                emoteDone = true;
+            }
+        }
+
         sleep(CONFIG.SPAWN_POLL_MS);
     }
     return STATE.DETECT;
