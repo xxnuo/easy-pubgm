@@ -65,7 +65,9 @@ var CONFIG = {
     SPAWN_EMOTE_ENABLED: true,
     SPAWN_EMOTE_NAME: '打歌舞',
     SPAWN_EMOTE_KEYWORDS: '打歌舞|打歌',
-    SPAWN_EMOTE_MAX_ATTEMPTS: 2
+    SPAWN_EMOTE_MAX_ATTEMPTS: 2,
+    SPAWN_EMOTE_TOP_SLOT_FALLBACK: true,
+    SPAWN_EMOTE_FALLBACK_NY: 0.215
 };
 
 var STATE = {
@@ -937,6 +939,7 @@ function loadCalib() {
             fullMap: CALIB.fullMap ? true : false,
             joystick: CALIB.joystick ? true : false,
             emoteBtn: CALIB.emoteBtn ? true : false,
+            emoteTarget: CALIB.emoteTarget ? CALIB.emoteTarget.name : null,
             leaveBtn: CALIB.leaveBtn ? true : false,
             camera: CALIB.camera ? CALIB.camera : null
         }));
@@ -949,6 +952,7 @@ function loadCalib() {
             fullMap: null,
             joystick: null,
             emoteBtn: null,
+            emoteTarget: null,
             leaveBtn: null,
             diveBtn: null,
             camera: {
@@ -2492,9 +2496,15 @@ function triggerSpawnEmoteDance() {
             var wheelRes = detectText(checkImg, { region: wheelRoi, maxSideLen: 960 });
             var targetMatch = findMatch(wheelRes, CONFIG.SPAWN_EMOTE_KEYWORDS);
             if (targetMatch && targetMatch.bounds) {
+                var tb = targetMatch.bounds;
                 CALIB.emoteBtn = {
                     nx: clamp(cand.x / SCREEN.W, 0.35, 0.80),
                     ny: clamp(cand.y / SCREEN.H, 0.02, 0.25)
+                };
+                CALIB.emoteTarget = {
+                    name: CONFIG.SPAWN_EMOTE_NAME,
+                    nx: clamp(((tb.left + tb.right) * 0.5) / SCREEN.W, 0.25, 0.75),
+                    ny: clamp(((tb.top + tb.bottom) * 0.5) / SCREEN.H, 0.12, 0.90)
                 };
                 saveCalib();
                 clickMatch(targetMatch, { maxOffset: 4, clickTime: 65 });
@@ -2511,6 +2521,58 @@ function triggerSpawnEmoteDance() {
                     ny: clamp(cand.y / SCREEN.H, 0.02, 0.25)
                 };
                 saveCalib();
+
+                var fbPt = null;
+                if (CALIB.emoteTarget && CALIB.emoteTarget.name === CONFIG.SPAWN_EMOTE_NAME) {
+                    fbPt = {
+                        x: Math.round(SCREEN.W * CALIB.emoteTarget.nx),
+                        y: Math.round(SCREEN.H * CALIB.emoteTarget.ny),
+                        mode: 'target_cache'
+                    };
+                } else if (CONFIG.SPAWN_EMOTE_TOP_SLOT_FALLBACK) {
+                    var photoMatch = findMatch(wheelRes, '拍摄模式');
+                    var wheelCx = (photoMatch && photoMatch.bounds)
+                        ? Math.round((photoMatch.bounds.left + photoMatch.bounds.right) * 0.5)
+                        : Math.round(SCREEN.W * 0.50);
+                    var tabMatch = findMatch(wheelRes, '喷漆') || findMatch(wheelRes, '动作');
+                    var tabBottom = (tabMatch && tabMatch.bounds) ? tabMatch.bounds.bottom : 0;
+                    var wheelTopY = Math.max(
+                        tabBottom + Math.round(SCREEN.H * 0.06),
+                        Math.round(SCREEN.H * CONFIG.SPAWN_EMOTE_FALLBACK_NY)
+                    );
+                    fbPt = { x: wheelCx, y: wheelTopY, mode: 'top_slot_geom' };
+                }
+
+                if (fbPt) {
+                    clickPoint(fbPt.x, fbPt.y, { maxOffset: 5, clickTime: 65 });
+                    sleep(350);
+                    var afterFbImg = safeCapture();
+                    if (afterFbImg) {
+                        try {
+                            var afterTl = detectText(afterFbImg, { region: tlRoi, tier: 'fast' });
+                            if (findMatch(afterTl, '剩余|舱内')) {
+                                return 'ON_PLANE';
+                            }
+                            var tabRes = detectText(afterFbImg, {
+                                region: normRegion(0.36, 0.02, 0.32, 0.14),
+                                maxSideLen: 640
+                            });
+                            if (!findMatch(tabRes, '动作|喷漆')) {
+                                tip('出生岛跳舞: ' + CONFIG.SPAWN_EMOTE_NAME);
+                                log('[EMOTE] triggered ' + CONFIG.SPAWN_EMOTE_NAME + ' via ' + cand.source +
+                                    ' fallback(' + fbPt.mode + ')');
+                                return 'DANCING';
+                            }
+                        } finally {
+                            safeRecycle(afterFbImg);
+                        }
+                    }
+                    if (fbPt.mode === 'target_cache') {
+                        CALIB.emoteTarget = null;
+                        saveCalib();
+                    }
+                }
+
                 closeEmoteWheelIfOpen(cand);
                 log('[EMOTE] wheel opened via ' + cand.source + ' but target not found: ' + CONFIG.SPAWN_EMOTE_NAME);
                 return 'NOT_FOUND';
