@@ -60,9 +60,10 @@ class FullscreenViewerActivity : AppCompatActivity() {
                     if (!moved) {
                         barCollapsed = !barCollapsed
                         binding.barActions.visibility = if (barCollapsed) View.GONE else View.VISIBLE
-                        binding.btnBarHandle.setImageResource(
+                        binding.ivBarHandle.setImageResource(
                             if (barCollapsed) R.drawable.ic_expand else R.drawable.ic_collapse
                         )
+                        binding.tvBarHandle.text = if (barCollapsed) "工具栏" else "收起"
                     }
                     true
                 }
@@ -94,14 +95,21 @@ class FullscreenViewerActivity : AppCompatActivity() {
                     s.scriptStatusText.isNotBlank() -> s.scriptStatusText
                     else -> "副屏 #${s.displayId}"
                 }
-                binding.btnFsPause.setImageResource(
+                binding.ivFsPause.setImageResource(
                     if (s.scriptPaused) R.drawable.ic_play else R.drawable.ic_pause
                 )
-                val pTint = if (s.scriptPaused) R.color.accent_green else R.color.accent_amber
-                binding.btnFsPause.setColorFilter(ContextCompat.getColor(this@FullscreenViewerActivity, pTint))
-                binding.btnFsMute.setImageResource(
-                    if (s.gameMuted) R.drawable.ic_mute else R.drawable.ic_unmute
+                val pColor = ContextCompat.getColor(
+                    this@FullscreenViewerActivity,
+                    if (s.scriptPaused) R.color.accent_green else R.color.accent_amber
                 )
+                binding.ivFsPause.setColorFilter(pColor)
+                binding.tvFsPause.setTextColor(pColor)
+                binding.tvFsPause.text = if (s.scriptPaused) "恢复脚本" else "暂停脚本"
+
+                binding.ivFsMute.setImageResource(
+                    if (s.gameMuted) R.drawable.ic_unmute else R.drawable.ic_mute
+                )
+                binding.tvFsMute.text = if (s.gameMuted) "取消静音" else "静音游戏"
             }
         }
     }

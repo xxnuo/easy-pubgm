@@ -103,13 +103,15 @@ class MainActivity : AppCompatActivity() {
             VirtualDisplayService.instance?.sendTouch(action, index, ids, xs, ys)
         }
 
-        binding.btnFullscreen.setOnClickListener {
+        val openFullscreen = View.OnClickListener {
             if (!VirtualDisplayService.state.value.vdRunning) {
                 Toast.makeText(this, "请先启动虚拟副屏", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
+                return@OnClickListener
             }
             startActivity(Intent(this, FullscreenViewerActivity::class.java))
         }
+        binding.btnFullscreen.setOnClickListener(openFullscreen)
+        binding.btnEnterFullscreen.setOnClickListener(openFullscreen)
 
         binding.btnPrimaryToggle.setOnClickListener {
             val s = VirtualDisplayService.state.value
@@ -186,6 +188,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val controlsEnabled = s.vdRunning && !s.busy
+        binding.btnEnterFullscreen.isEnabled = controlsEnabled
         binding.btnScriptToggle.isEnabled = controlsEnabled
         binding.btnPauseToggle.isEnabled = controlsEnabled
         binding.btnRelaunchGame.isEnabled = controlsEnabled
@@ -193,8 +196,25 @@ class MainActivity : AppCompatActivity() {
         binding.btnSendBack.isEnabled = controlsEnabled
 
         binding.btnScriptToggle.text = if (s.scriptConnected) "停止脚本" else "启动脚本"
+        binding.btnScriptToggle.setIconResource(
+            if (s.scriptConnected) R.drawable.ic_close else R.drawable.ic_play
+        )
+        binding.btnScriptToggle.iconTint = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (s.scriptConnected) R.color.accent_red else R.color.accent_green)
+        )
+
         binding.btnPauseToggle.text = if (s.scriptPaused) "恢复脚本" else "暂停脚本"
+        binding.btnPauseToggle.setIconResource(
+            if (s.scriptPaused) R.drawable.ic_play else R.drawable.ic_pause
+        )
+        binding.btnPauseToggle.iconTint = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (s.scriptPaused) R.color.accent_green else R.color.accent_amber)
+        )
+
         binding.btnMuteToggle.text = if (s.gameMuted) "取消静音" else "静音游戏"
+        binding.btnMuteToggle.setIconResource(
+            if (s.gameMuted) R.drawable.ic_unmute else R.drawable.ic_mute
+        )
 
         when {
             !s.vdRunning && s.errorText.isNotBlank() -> {

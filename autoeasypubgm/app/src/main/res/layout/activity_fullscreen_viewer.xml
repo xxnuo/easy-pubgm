@@ -11,28 +11,50 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- Draggable collapsible translucent floating toolbar -->
+    <!-- Draggable collapsible translucent floating toolbar with labeled buttons -->
     <LinearLayout
         android:id="@+id/floatingBar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|start"
         android:layout_marginStart="20dp"
-        android:layout_marginTop="14dp"
+        android:layout_marginTop="16dp"
         android:background="@drawable/bg_floating_bar"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:padding="4dp">
+        android:paddingHorizontal="6dp"
+        android:paddingVertical="4dp">
 
-        <ImageButton
+        <LinearLayout
             android:id="@+id/btnBarHandle"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
+            android:layout_width="wrap_content"
+            android:layout_height="52dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="折叠或展开工具栏"
-            android:padding="8dp"
-            android:src="@drawable/ic_collapse"
-            app:tint="@color/text_primary" />
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:minWidth="58dp"
+            android:orientation="vertical"
+            android:paddingHorizontal="6dp">
+
+            <ImageView
+                android:id="@+id/ivBarHandle"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_collapse"
+                app:tint="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/tvBarHandle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:singleLine="true"
+                android:text="收起"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp" />
+        </LinearLayout>
 
         <LinearLayout
             android:id="@+id/barActions"
@@ -45,63 +67,169 @@
                 android:id="@+id/tvFsStatus"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:maxWidth="140dp"
                 android:ellipsize="end"
+                android:maxWidth="150dp"
+                android:paddingHorizontal="8dp"
                 android:singleLine="true"
-                android:paddingHorizontal="6dp"
                 android:text="副屏运行中"
                 android:textColor="@color/text_primary"
-                android:textSize="11sp" />
+                android:textSize="12sp"
+                android:textStyle="bold" />
 
-            <ImageButton
+            <View
+                android:layout_width="1dp"
+                android:layout_height="28dp"
+                android:layout_marginHorizontal="2dp"
+                android:background="#33FFFFFF" />
+
+            <LinearLayout
                 android:id="@+id/btnFsBack"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="wrap_content"
+                android:layout_height="52dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="返回键"
-                android:padding="8dp"
-                android:src="@drawable/ic_back"
-                app:tint="@color/text_primary" />
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minWidth="58dp"
+                android:orientation="vertical"
+                android:paddingHorizontal="8dp">
 
-            <ImageButton
+                <ImageView
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_back"
+                    app:tint="@color/text_primary" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:singleLine="true"
+                    android:text="副屏返回"
+                    android:textColor="@color/text_primary"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/btnFsPause"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="wrap_content"
+                android:layout_height="52dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="暂停或恢复脚本"
-                android:padding="8dp"
-                android:src="@drawable/ic_pause"
-                app:tint="@color/accent_amber" />
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minWidth="58dp"
+                android:orientation="vertical"
+                android:paddingHorizontal="8dp">
 
-            <ImageButton
+                <ImageView
+                    android:id="@+id/ivFsPause"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_pause"
+                    app:tint="@color/accent_amber" />
+
+                <TextView
+                    android:id="@+id/tvFsPause"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:singleLine="true"
+                    android:text="暂停脚本"
+                    android:textColor="@color/accent_amber"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/btnFsMute"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="wrap_content"
+                android:layout_height="52dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="静音切换"
-                android:padding="8dp"
-                android:src="@drawable/ic_mute"
-                app:tint="@color/text_primary" />
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minWidth="58dp"
+                android:orientation="vertical"
+                android:paddingHorizontal="8dp">
 
-            <ImageButton
+                <ImageView
+                    android:id="@+id/ivFsMute"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_mute"
+                    app:tint="@color/text_primary" />
+
+                <TextView
+                    android:id="@+id/tvFsMute"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:singleLine="true"
+                    android:text="静音游戏"
+                    android:textColor="@color/text_primary"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/btnFsRelaunch"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="wrap_content"
+                android:layout_height="52dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="重拉游戏"
-                android:padding="8dp"
-                android:src="@drawable/ic_refresh"
-                app:tint="@color/text_primary" />
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minWidth="58dp"
+                android:orientation="vertical"
+                android:paddingHorizontal="8dp">
 
-            <ImageButton
+                <ImageView
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_refresh"
+                    app:tint="@color/text_primary" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:singleLine="true"
+                    android:text="重拉游戏"
+                    android:textColor="@color/text_primary"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/btnFsExit"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="wrap_content"
+                android:layout_height="52dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="退出全屏"
-                android:padding="8dp"
-                android:src="@drawable/ic_close"
-                app:tint="@color/accent_red" />
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:minWidth="58dp"
+                android:orientation="vertical"
+                android:paddingHorizontal="8dp">
+
+                <ImageView
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_close"
+                    app:tint="@color/accent_red" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:singleLine="true"
+                    android:text="退出全屏"
+                    android:textColor="@color/accent_red"
+                    android:textSize="11sp" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
