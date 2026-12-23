@@ -33,7 +33,11 @@ var CONFIG = {
     SPAWN_EMOTE_INIT_DELAY_MS: 3000,
     SPAWN_EMOTE_RETRY_INTERVAL_MS: 4000,
     SPAWN_EMOTE_TOP_SLOT_FALLBACK: true,
-    SPAWN_EMOTE_FALLBACK_NY: 0.160
+    SPAWN_EMOTE_FALLBACK_NY: 0.160,
+    STARTUP_POPUP_DISMISS_ENABLED: true,
+    STARTUP_LOBBY_SETUP_ENABLED: true,
+    STARTUP_SET_LOWEST_FPS: true,
+    STARTUP_SELECT_CLASSIC_ERANGEL_SOLO_SQUAD: true
 };
 
 var STATE = {
@@ -73,7 +77,8 @@ var RUNTIME = {
     activePlan: null,
     matchTimer: null,
     scoreRecordedForMatch: false,
-    startupGraceDone: false
+    startupGraceDone: false,
+    lobbySetupDone: false
 };
 
 var BRIDGE_HOST = '127.0.0.1';
@@ -3713,9 +3718,550 @@ function findLeaveButton(img, preferLeftOnly) {
     return null;
 }
 
-function isLobbyScreen(topLeftResults) {
-    // 极简高确定性大厅锚点：左上出现「开始游戏」且无「匹配中」，不依赖易轮播副标题词
-    return !!findMatch(topLeftResults, '开始游戏') && !findMatch(topLeftResults, '匹配中');
+function isRegionBright(img, rect, vThresh) {
+    if (!img || !img.mat || !rect || rect.length < 4) return 0;
+    var r = clampRegion(rect, img.width, img.height);
+    var thresh = (typeof vThresh === 'number') ? vThresh : 160;
+    var sub = null;
+    try {
+        sub = img.mat.submat(new CV.Rect(r[0], r[1], r[2], r[3]));
+        var ch = sub.channels();
+        var rows = r[3];
+        var cols = r[2];
+        var arr = allocJavaArray(java.lang.Byte.TYPE, rows * cols * ch);
+        sub.get(0, 0, arr);
+        var bright = 0;
+        var total = 0;
+        for (var y = 0; y < rows; y += 2) {
+            var rowOff = y * cols * ch;
+            for (var x = 0; x < cols; x += 2) {
+                var o = rowOff + x * ch;
+                var c0 = arr[o] & 0xFF;
+                var c1 = (ch >= 3) ? (arr[o + 1] & 0xFF) : c0;
+                var c2 = (ch >= 3) ? (arr[o + 2] & 0xFF) : c0;
+                var mx = c0 > c1 ? c0 : c1;
+                if (c2 > mx) mx = c2;
+                if (mx > thresh) bright++;
+                total++;
+            }
+        }
+        return total > 0 ? (bright / total) : 0;
+    } catch (e) {
+        return 0;
+    } finally {
+        releaseMats([sub]);
+    }
+}
+
+function countYellowRatioInRect(img, rect) {
+    if (!img || !img.mat || !rect || rect.length < 4) return 0;
+    var r = clampRegion(rect, img.width, img.height);
+    var sub = null;
+    try {
+        sub = img.mat.submat(new CV.Rect(r[0], r[1], r[2], r[3]));
+        var ch = sub.channels();
+        var rows = r[3];
+        var cols = r[2];
+        var arr = allocJavaArray(java.lang.Byte.TYPE, rows * cols * ch);
+        sub.get(0, 0, arr);
+        var yel = 0;
+        var total = rows * cols;
+        for (var i = 0; i < total; i++) {
+            var o = i * ch;
+            var rv = (ch >= 3) ? ((MAT_IS_RGBA ? arr[o] : arr[o + 2]) & 0xFF) : (arr[o] & 0xFF);
+            var gv = (ch >= 3) ? (arr[o + 1] & 0xFF) : rv;
+            var bv = (ch >= 3) ? ((MAT_IS_RGBA ? arr[o + 2] : arr[o]) & 0xFF) : rv;
+            if (rv > 180 && gv > 130 && bv < 95) yel++;
+        }
+        return total > 0 ? (yel / total) : 0;
+    } catch (e) {
+        return 0;
+    } finally {
+        releaseMats([sub]);
+    }
+}
+
+function findBrightCloseX(img, roi) {
+    if (!img || !img.mat || !roi) return null;
+    var r = clampRegion(roi, img.width, img.height);
+    var sub = null;
+    var bgr = new CV.Mat();
+    var hsv = new CV.Mat();
+    var mask = new CV.Mat();
+    var labels = new CV.Mat();
+    var stats = new CV.Mat();
+    var cents = new CV.Mat();
+    try {
+        sub = img.mat.submat(new CV.Rect(r[0], r[1], r[2], r[3]));
+        cvtSourceMatToBgr(sub, bgr);
+        CV.Imgproc.cvtColor(bgr, hsv, CV.Imgproc.COLOR_BGR2HSV);
+        CV.Core.inRange(hsv, new CV.Scalar(0, 0, 205), new CV.Scalar(180, 45, 255), mask);
+
+        var numL = CV.Imgproc.connectedComponentsWithStats(mask, labels, stats, cents, 8, CV.CvType.CV_32S);
+        if (numL <= 1) return null;
+
+        var statArr = allocJavaArray(java.lang.Integer.TYPE, numL * 5);
+        var centArr = allocJavaArray(java.lang.Double.TYPE, numL * 2);
+        stats.get(0, 0, statArr);
+        cents.get(0, 0, centArr);
+
+        var minSide = Math.max(10, Math.round(img.height * 0.018));
+        var maxSide = Math.max(minSide + 4, Math.round(img.height * 0.090));
+        var best = null;
+        for (var i = 1; i < numL; i++) {
+            var bw = statArr[i * 5 + 2];
+            var bh = statArr[i * 5 + 3];
+            var area = statArr[i * 5 + 4];
+            if (bw < minSide || bw > maxSide || bh < minSide || bh > maxSide) continue;
+            var ar = bw / Math.max(1, bh);
+            if (ar < 0.65 || ar > 1.50) continue;
+            var fill = area / Math.max(1, bw * bh);
+            if (fill < 0.08 || fill > 0.60) continue;
+            if (!best || area > best.area) {
+                best = {
+                    x: Math.round(r[0] + centArr[i * 2]),
+                    y: Math.round(r[1] + centArr[i * 2 + 1]),
+                    area: area
+                };
+            }
+        }
+        return best ? { x: best.x, y: best.y } : null;
+    } catch (e) {
+        return null;
+    } finally {
+        releaseMats([cents, stats, labels, mask, hsv, bgr, sub]);
+    }
+}
+
+function isLobbyScreen(topLeftResults, img) {
+    // 极简高确定性大厅锚点：左上出现「开始游戏」且无「匹配中」；传入 img 时再校验按钮亮度过滤活动弹窗黑幕
+    var startBtn = findMatch(topLeftResults, '开始游戏');
+    if (!startBtn || !!findMatch(topLeftResults, '匹配中')) return false;
+    if (img) {
+        var checkRect;
+        if (startBtn.bounds) {
+            checkRect = [
+                Math.floor(startBtn.bounds.left),
+                Math.floor(startBtn.bounds.top),
+                Math.max(8, Math.ceil(startBtn.bounds.right - startBtn.bounds.left)),
+                Math.max(8, Math.ceil(startBtn.bounds.bottom - startBtn.bounds.top))
+            ];
+        } else {
+            checkRect = normRegion(0.04, 0.01, 0.14, 0.10);
+        }
+        if (isRegionBright(img, checkRect, 160) < 0.35) return false;
+    }
+    return true;
+}
+
+function dismissStartupOverlayIfAny(img, tlRes) {
+    if (!CONFIG.STARTUP_POPUP_DISMISS_ENABLED || !img) return null;
+
+    // 1. 登录公告弹窗
+    var annRes = detectText(img, { region: normRegion(0.15, 0.08, 0.35, 0.38), maxSideLen: 640, upscaleForLowRes: true });
+    if (findMatch(annRes, '更新公告|历史修复公告|公告')) {
+        var annX = findBrightCloseX(img, normRegion(0.75, 0.11, 0.10, 0.10)) || {
+            x: Math.round(SCREEN.W * 0.797),
+            y: Math.round(SCREEN.H * 0.157)
+        };
+        tip('关闭公告弹窗');
+        clickPoint(annX.x, annX.y, { maxOffset: 4, clickTime: 70 });
+        log('[STARTUP] closed announcement popup at (' + annX.x + ',' + annX.y + ')');
+        return 'DETECT';
+    }
+
+    // 2. 居中提示对话框（排除带“立即前往/立即抢号”的活动推广窗）
+    var popRes = detectText(img, { region: normRegion(0.22, 0.28, 0.56, 0.55), maxSideLen: 640, upscaleForLowRes: true });
+    var hasPromoBtn = !!findMatch(popRes, '立即前往|立即抢号|立即参与|立即领取|前往查看');
+    if (!hasPromoBtn) {
+        var popupBtn = findMatch(popRes, '暂不需要|返回大厅|退出观战|继续|确定|我知道了|知道了|同意|跳过');
+        if (popupBtn) {
+            tip('处理弹窗: ' + popupBtn.label);
+            clickMatch(popupBtn, { maxOffset: 6, clickTime: 70 });
+            log('[STARTUP] dismissed prompt: ' + popupBtn.label);
+            return RUNTIME.matchTimer !== null ? 'SETTLEMENT' : 'DETECT';
+        }
+    }
+
+    // 3. 压暗大厅活动弹窗
+    var isDimmedLobby = !!findMatch(tlRes, '开始游戏') && !isLobbyScreen(tlRes, img);
+    var brRes = detectText(img, { region: normRegion(0.62, 0.80, 0.36, 0.18), maxSideLen: 640, upscaleForLowRes: true });
+    var hasNoMoreToday = !!findMatch(brRes, '今日内不再弹出|不再提示|点击空白处关闭');
+    if (isDimmedLobby || hasNoMoreToday || hasPromoBtn) {
+        var actX = findBrightCloseX(img, normRegion(0.78, 0.04, 0.16, 0.16)) || {
+            x: Math.round(SCREEN.W * 0.851),
+            y: Math.round(SCREEN.H * 0.100)
+        };
+        tip('关闭活动弹窗');
+        clickPoint(actX.x, actX.y, { maxOffset: 4, clickTime: 70 });
+        log('[STARTUP] closed lobby activity popup at (' + actX.x + ',' + actX.y + ')' +
+            ' (dimmed=' + isDimmedLobby + ', noMore=' + hasNoMoreToday + ', promo=' + hasPromoBtn + ')');
+        return 'DETECT';
+    }
+
+    // 4. 全屏活动中心页
+    var rightTabRes = detectText(img, { region: normRegion(0.88, 0.08, 0.12, 0.45), maxSideLen: 640, upscaleForLowRes: true });
+    var isActCenter = !!findMatch(rightTabRes, '活动|资讯');
+    if (!isActCenter) {
+        var welfareRes = detectText(img, { region: normRegion(0.80, 0.08, 0.20, 0.55), maxSideLen: 640, upscaleForLowRes: true });
+        isActCenter = !!findMatch(welfareRes, '重磅福利|玩法福利');
+    }
+    if (isActCenter) {
+        var fullX = findBrightCloseX(img, normRegion(0.91, 0.01, 0.08, 0.09)) || {
+            x: Math.round(SCREEN.W * 0.946),
+            y: Math.round(SCREEN.H * 0.042)
+        };
+        tip('关闭活动中心');
+        clickPoint(fullX.x, fullX.y, { maxOffset: 4, clickTime: 70 });
+        log('[STARTUP] closed fullscreen activity center at (' + fullX.x + ',' + fullX.y + ')');
+        return 'DETECT';
+    }
+
+    // 5. 误停留在设置页或选图页
+    if (closeSettingsIfOpened(img)) {
+        log('[STARTUP] closed stray settings page');
+        return 'DETECT';
+    }
+    var mapLeftRes = detectText(img, { region: normRegion(0.02, 0.12, 0.30, 0.35), maxSideLen: 640, upscaleForLowRes: true });
+    if (findMatch(mapLeftRes, '经典吃鸡')) {
+        clickNormalized(0.946, 0.042, { maxOffset: 4, clickTime: 70 });
+        log('[STARTUP] closed stray map selector');
+        return 'DETECT';
+    }
+
+    return null;
+}
+
+function waitBackToCleanLobby(maxCloseTries) {
+    var tries = maxCloseTries || 2;
+    var tlRoi = normRegion(0.0, 0.0, 0.34, 0.36);
+    for (var i = 0; i <= tries; i++) {
+        var img = safeCapture();
+        if (img) {
+            try {
+                var tlRes = detectText(img, { region: tlRoi, tier: 'fast' });
+                if (isLobbyScreen(tlRes, img)) return true;
+            } finally {
+                safeRecycle(img);
+            }
+        }
+        if (i < tries) {
+            clickNormalized(0.946, 0.045, { maxOffset: 4, clickTime: 65 });
+            sleep(750);
+        }
+    }
+    return false;
+}
+
+function ensureLowestFrameRate() {
+    if (!CONFIG.STARTUP_SET_LOWEST_FPS) return;
+    tip('自动切换最低帧率');
+
+    // 1. 点击右下角菜单 ^ 打开抽屉并定位「设置」
+    var settingsHit = null;
+    for (var mt = 0; mt < 2; mt++) {
+        clickNormalized(0.940, 0.966, { maxOffset: 4, clickTime: 65 });
+        sleep(750);
+        var mImg = safeCapture();
+        if (mImg) {
+            try {
+                var drawerRes = detectText(mImg, { region: normRegion(0.70, 0.05, 0.30, 0.45), maxSideLen: 640, upscaleForLowRes: true });
+                settingsHit = findMatch(drawerRes, '设置');
+                if (settingsHit) break;
+            } finally {
+                safeRecycle(mImg);
+            }
+        }
+    }
+    if (settingsHit && settingsHit.bounds) {
+        clickMatch(settingsHit, { maxOffset: 5, clickTime: 65 });
+    } else {
+        clickNormalized(0.905, 0.145, { maxOffset: 5, clickTime: 65 });
+    }
+    sleep(900);
+
+    // 2. 确认进入设置页并点击「画面」
+    var gfxHit = null;
+    var inSettings = false;
+    var sImg = safeCapture();
+    if (sImg) {
+        try {
+            var sideRes = detectText(sImg, { region: normRegion(0.87, 0.06, 0.13, 0.70), maxSideLen: 640, upscaleForLowRes: true });
+            gfxHit = findMatch(sideRes, '画面');
+            inSettings = !!(gfxHit || findMatch(sideRes, '基础'));
+        } finally {
+            safeRecycle(sImg);
+        }
+    }
+    if (!inSettings) {
+        log('[SETUP] settings page did not open, returning to lobby');
+        waitBackToCleanLobby(2);
+        return;
+    }
+    if (gfxHit && gfxHit.bounds) {
+        clickMatch(gfxHit, { maxOffset: 5, clickTime: 65 });
+    } else {
+        clickNormalized(0.930, 0.280, { maxOffset: 5, clickTime: 65 });
+    }
+    sleep(750);
+
+    // 3. 在画面设置「帧数设置」下方寻找并点击「低」
+    var via = 'fallback';
+    var gImg = safeCapture();
+    var inGraphics = false;
+    var lowHit = null;
+    if (gImg) {
+        try {
+            var hdrRes = detectText(gImg, { region: normRegion(0.04, 0.12, 0.55, 0.45), maxSideLen: 640, upscaleForLowRes: true });
+            var fpsLabel = findMatch(hdrRes, '帧数设置');
+            inGraphics = !!(fpsLabel || findMatch(hdrRes, '画面品质'));
+            if (inGraphics) {
+                var rowY = (fpsLabel && fpsLabel.bounds)
+                    ? clamp(fpsLabel.bounds.bottom / SCREEN.H, 0.30, 0.50)
+                    : 0.40;
+                var lowRes = detectText(gImg, {
+                    region: normRegion(0.04, rowY, 0.26, 0.14),
+                    maxSideLen: 640,
+                    upscaleForLowRes: true
+                });
+                lowHit = findMatch(lowRes, '低', { exact: true });
+            }
+        } finally {
+            safeRecycle(gImg);
+        }
+    }
+    if (lowHit && lowHit.bounds) {
+        clickMatch(lowHit, { maxOffset: 4, clickTime: 65 });
+        via = 'ocr';
+    } else if (inGraphics) {
+        clickNormalized(0.098, 0.470, { maxOffset: 4, clickTime: 65 });
+        via = 'fallback';
+    } else {
+        log('[SETUP] graphics tab not detected, skipping frame rate click');
+        waitBackToCleanLobby(2);
+        return;
+    }
+    sleep(550);
+
+    // 4. 若弹出确认框则点「确定」
+    var cImg = safeCapture();
+    if (cImg) {
+        try {
+            var cRes = detectText(cImg, { region: normRegion(0.25, 0.35, 0.50, 0.40), maxSideLen: 640, upscaleForLowRes: true });
+            var cOk = findMatch(cRes, '确定');
+            if (cOk) {
+                clickMatch(cOk, { maxOffset: 5, clickTime: 65 });
+                sleep(400);
+            }
+        } finally {
+            safeRecycle(cImg);
+        }
+    }
+
+    log('[SETUP] switched frame rate to 低 (via ' + via + ')');
+    clickNormalized(0.946, 0.045, { maxOffset: 4, clickTime: 65 });
+    sleep(750);
+    waitBackToCleanLobby(1);
+}
+
+function ensureClassicErangelSoloSquad() {
+    if (!CONFIG.STARTUP_SELECT_CLASSIC_ERANGEL_SOLO_SQUAD) return;
+    tip('选择经典海岛四人关匹配');
+
+    // 1. 打开大厅左上角选图卡片
+    var entered = false;
+    var classicBtn = null;
+    for (var ot = 0; ot < 2; ot++) {
+        clickNormalized(0.110, 0.190, { maxOffset: 6, clickTime: 65 });
+        sleep(950);
+        var mImg = safeCapture();
+        if (mImg) {
+            try {
+                var leftRes = detectText(mImg, { region: normRegion(0.02, 0.12, 0.32, 0.35), maxSideLen: 640, upscaleForLowRes: true });
+                classicBtn = findMatch(leftRes, '经典吃鸡');
+                var topRes = detectText(mImg, { region: normRegion(0.55, 0.00, 0.35, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+                if (classicBtn || findMatch(topRes, '自动匹配队友')) {
+                    entered = true;
+                    break;
+                }
+                var tabRes = detectText(mImg, { region: normRegion(0.02, 0.00, 0.35, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+                var peaceTab = findMatch(tabRes, '和平精英');
+                if (peaceTab) {
+                    clickMatch(peaceTab, { maxOffset: 5, clickTime: 65 });
+                    sleep(600);
+                    entered = true;
+                    break;
+                }
+            } finally {
+                safeRecycle(mImg);
+            }
+        }
+    }
+    if (!entered) {
+        log('[SETUP] map selector did not open, returning to lobby');
+        waitBackToCleanLobby(1);
+        return;
+    }
+
+    // 2. 点击「经典吃鸡」
+    if (classicBtn && classicBtn.bounds) {
+        clickMatch(classicBtn, { maxOffset: 5, clickTime: 65 });
+    } else {
+        clickNormalized(0.115, 0.255, { maxOffset: 5, clickTime: 65 });
+    }
+    sleep(650);
+
+    // 3. 确认处于排位（仅当顶栏显示“切换经典排位”时点击切换）
+    var rImg = safeCapture();
+    if (rImg) {
+        try {
+            var swRes = detectText(rImg, { region: normRegion(0.50, 0.00, 0.20, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+            var swRank = findMatch(swRes, '切换经典排位');
+            if (swRank) {
+                clickMatch(swRank, { maxOffset: 4, clickTime: 65 });
+                sleep(600);
+                log('[SETUP] switched to classic ranked mode');
+            }
+        } finally {
+            safeRecycle(rImg);
+        }
+    }
+
+    // 4. 在右侧地图区选择「经典海岛」
+    var erangelHit = null;
+    var mapImg = safeCapture();
+    if (mapImg) {
+        try {
+            var mapRes = detectText(mapImg, { region: normRegion(0.52, 0.08, 0.46, 0.80), maxSideLen: 960, upscaleForLowRes: true });
+            erangelHit = findMatch(mapRes, '经典海岛', { exact: true }) || findMatch(mapRes, '经典海岛');
+        } finally {
+            safeRecycle(mapImg);
+        }
+    }
+    if (erangelHit && erangelHit.bounds) {
+        clickMatch(erangelHit, { maxOffset: 6, clickTime: 65 });
+    } else {
+        clickNormalized(0.850, 0.230, { maxOffset: 6, clickTime: 65 });
+    }
+    sleep(450);
+
+    // 5. 确认顶右为「四人」（不含「四人」则点开下拉选「4」后收起）
+    var needSquad4 = false;
+    var sqImg = safeCapture();
+    if (sqImg) {
+        try {
+            var sqRes = detectText(sqImg, { region: normRegion(0.76, 0.00, 0.18, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+            needSquad4 = !findMatch(sqRes, '四人|4人');
+        } finally {
+            safeRecycle(sqImg);
+        }
+    }
+    if (needSquad4) {
+        clickNormalized(0.862, 0.042, { maxOffset: 4, clickTime: 65 });
+        sleep(550);
+        clickNormalized(0.869, 0.309, { maxOffset: 4, clickTime: 65 });
+        sleep(450);
+        clickNormalized(0.862, 0.042, { maxOffset: 4, clickTime: 65 });
+        sleep(400);
+        log('[SETUP] selected 4-player squad');
+    }
+
+    // 6. 检查并关闭「自动匹配队友」
+    var autoMatchOff = false;
+    for (var at = 0; at < 2; at++) {
+        var aImg = safeCapture();
+        if (!aImg) break;
+        var needToggle = false;
+        var clickPt = null;
+        var ratio = 0;
+        try {
+            var amRes = detectText(aImg, { region: normRegion(0.60, 0.00, 0.25, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+            var matchHit = findMatch(amRes, '自动匹配队友');
+            var boxW = Math.round(SCREEN.W * 0.026);
+            var boxRect = (matchHit && matchHit.bounds)
+                ? [
+                    Math.max(0, Math.floor(matchHit.bounds.left - boxW)),
+                    Math.max(0, Math.floor(matchHit.bounds.top - SCREEN.H * 0.012)),
+                    boxW,
+                    Math.round(SCREEN.H * 0.050)
+                ]
+                : [
+                    Math.round(SCREEN.W * 0.675),
+                    Math.round(SCREEN.H * 0.015),
+                    Math.round(SCREEN.W * 0.025),
+                    Math.round(SCREEN.H * 0.050)
+                ];
+            ratio = countYellowRatioInRect(aImg, boxRect);
+            if (ratio >= 0.015) {
+                needToggle = true;
+                clickPt = (matchHit && matchHit.bounds)
+                    ? {
+                        x: Math.round((matchHit.bounds.left + matchHit.bounds.right) * 0.5),
+                        y: Math.round((matchHit.bounds.top + matchHit.bounds.bottom) * 0.5)
+                    }
+                    : {
+                        x: Math.round(SCREEN.W * 0.713),
+                        y: Math.round(SCREEN.H * 0.042)
+                    };
+            } else {
+                autoMatchOff = true;
+            }
+        } finally {
+            safeRecycle(aImg);
+        }
+        if (!needToggle) {
+            if (at === 0) log('[SETUP] auto-match already off (yellow=' + ratio.toFixed(3) + ')');
+            break;
+        }
+        clickPoint(clickPt.x, clickPt.y, { maxOffset: 4, clickTime: 65 });
+        log('[SETUP] toggled auto-match off (try=' + (at + 1) + ', yellow=' + ratio.toFixed(3) + ')');
+        sleep(500);
+    }
+
+    // 7. 点击右下角黄色「确定」返回大厅
+    var cfHit = null;
+    var fImg = safeCapture();
+    if (fImg) {
+        try {
+            var cfRes = detectText(fImg, { region: normRegion(0.80, 0.86, 0.19, 0.13), maxSideLen: 640, upscaleForLowRes: true });
+            cfHit = findMatch(cfRes, '确定');
+        } finally {
+            safeRecycle(fImg);
+        }
+    }
+    if (cfHit && cfHit.bounds) {
+        clickMatch(cfHit, { maxOffset: 5, clickTime: 65 });
+    } else {
+        clickNormalized(0.900, 0.938, { maxOffset: 5, clickTime: 65 });
+    }
+    sleep(850);
+    if (!waitBackToCleanLobby(1)) {
+        clickNormalized(0.946, 0.042, { maxOffset: 4, clickTime: 65 });
+        sleep(600);
+    }
+
+    if (autoMatchOff) {
+        log('[SETUP] classic Erangel 4-player + auto-match off confirmed');
+    } else {
+        log('[WARN] classic Erangel setup finished, auto-match off unconfirmed');
+    }
+}
+
+function runLobbyStartupSetup() {
+    if (!CONFIG.STARTUP_LOBBY_SETUP_ENABLED || RUNTIME.lobbySetupDone) return;
+    RUNTIME.lobbySetupDone = true;
+    try {
+        ensureLowestFrameRate();
+    } catch (e1) {
+        log('[WARN] ensureLowestFrameRate failed: ' + e1);
+        waitBackToCleanLobby(2);
+    }
+    try {
+        ensureClassicErangelSoloSquad();
+    } catch (e2) {
+        log('[WARN] ensureClassicErangelSoloSquad failed: ' + e2);
+        waitBackToCleanLobby(2);
+    }
 }
 
 // ============================================================================
@@ -3746,7 +4292,7 @@ function handleDetect() {
             log('[STATE] DETECT -> MATCHING (' + (nowMs() - t0) + 'ms)');
             return STATE.MATCHING;
         }
-        if (isLobbyScreen(tlRes)) {
+        if (isLobbyScreen(tlRes, img)) {
             log('[STATE] DETECT -> LOBBY (' + (nowMs() - t0) + 'ms)');
             tip('已识别大厅');
             if (!RUNTIME.startupGraceDone) {
@@ -3785,14 +4331,15 @@ function handleDetect() {
             return STATE.SPAWN_ISLAND;
         }
 
-        // 居中弹窗兜底（收窄至居中区域，防误触左下悬浮窗/聊天框）
-        var popRes = detectText(img, { region: normRegion(0.22, 0.28, 0.56, 0.52), maxSideLen: 640 });
-        var popupBtn = findMatch(popRes, '暂不需要|返回大厅|退出观战|继续|确定');
-        if (popupBtn) {
-            tip('处理弹窗: ' + popupBtn.label);
-            clickMatch(popupBtn, { maxOffset: 6, clickTime: 70 });
+        // 启动公告 / 提示 / 活动弹窗 / 全屏活动中心 / 误停留子页 自动关闭
+        var overlayAction = dismissStartupOverlayIfAny(img, tlRes);
+        if (overlayAction === 'SETTLEMENT') {
             sleep(400);
             return STATE.SETTLEMENT;
+        }
+        if (overlayAction === 'DETECT') {
+            sleep(900);
+            return STATE.DETECT;
         }
 
         tip('等待识别界面...');
@@ -3804,6 +4351,8 @@ function handleDetect() {
 }
 
 function handleLobby() {
+    runLobbyStartupSetup();
+
     RUNTIME.activePlan = null;
     RUNTIME.scoreRecordedForMatch = false;
     RUNTIME.matchTimer = newMatchTimer();
@@ -3934,7 +4483,7 @@ function handleSpawnIsland() {
             var tlRes = detectText(img, { region: tlRoi, tier: 'fast' });
             if (findMatch(tlRes, '剩余|舱内')) {
                 nextState = STATE.ON_PLANE;
-            } else if (isLobbyScreen(tlRes)) {
+            } else if (isLobbyScreen(tlRes, img)) {
                 nextState = STATE.LOBBY;
             } else {
                 var botRes = detectText(img, { region: botRoi, tier: 'fast' });
@@ -4524,7 +5073,7 @@ function handleSettlement() {
             } else {
                 // 2. 无底部按钮时检查左上角是否已回到大厅
                 var tlRes = detectText(img, { region: tlRoi, tier: 'fast' });
-                if (isLobbyScreen(tlRes)) {
+                if (isLobbyScreen(tlRes, img)) {
                     flushMatchTelemetry();
                     tip('已回到大厅');
                     nextState = STATE.LOBBY;
@@ -4545,7 +5094,7 @@ function handleSettlement() {
                             clickMatch(popBtn, { maxOffset: 8, clickTime: 70 });
                         } else {
                             var tlAcc = detectText(img, { region: tlRoi, tier: 'accurate', maxSideLen: 640 });
-                            if (isLobbyScreen(tlAcc)) {
+                            if (isLobbyScreen(tlAcc, img)) {
                                 flushMatchTelemetry();
                                 tip('已回到大厅');
                                 nextState = STATE.LOBBY;

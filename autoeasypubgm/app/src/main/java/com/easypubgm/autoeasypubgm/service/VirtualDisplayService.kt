@@ -275,15 +275,15 @@ class VirtualDisplayService : Service() {
                     appendLog("降级记录: ${r.tierError}")
                 }
 
-                // Exempt self, AutoJS6, and RapidOCR from HyperOS SmartPower / freezer
+                // Exempt self, AutoJS6, RapidOCR, and PUBGM from HyperOS SmartPower / freezer
                 withContext(Dispatchers.IO) {
                     runCatching {
                         r.client.whitelistPackages(
-                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG)
+                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
                         )
                     }
                 }
-                appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR)")
+                appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR/PUBGM)")
                 acquireWakeLock()
 
                 val muted = if (settings.muteGameAudio) {
@@ -318,15 +318,28 @@ class VirtualDisplayService : Service() {
                 updateNotification()
                 ensurePreviewLoop()
 
+                // Start AutoJS6 before launching PUBGM so HyperOS AurogonImmobulusMode does not freeze PUBGM mid-splash
+                if (autoLaunchScript && settings.autoStartScript) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            AutoJsLauncher.prepareAndLaunch(
+                                context = this@VirtualDisplayService,
+                                daemon = r.client,
+                                targetScriptPath = settings.targetScriptPath,
+                                onLog = { appendLog(it) }
+                            )
+                        }.onFailure { e ->
+                            appendLog("脚本启动失败: ${e.message}")
+                            _state.update { it.copy(errorText = e.message ?: "脚本启动失败") }
+                        }
+                    }
+                    delay(800)
+                }
+
                 val launchRes = withContext(Dispatchers.IO) {
                     r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
                 }
                 appendLog("拉起和平精英 (display=${r.displayId}): ${launchRes.body.trim().replace("\n", " ")}")
-
-                if (autoLaunchScript && settings.autoStartScript) {
-                    delay(1200)
-                    launchScriptOnly()
-                }
             } catch (e: Throwable) {
                 appendLog("启动失败: ${e.message}")
                 _state.update { it.copy(busy = false, errorText = e.message ?: "启动失败") }
@@ -351,6 +364,8 @@ class VirtualDisplayService : Service() {
                     targetScriptPath = settings.targetScriptPath,
                     onLog = { appendLog(it) }
                 )
+                delay(600)
+                runCatching { client.launchComponent(AppConfig.PUBGM_COMPONENT) }
             } catch (e: Throwable) {
                 appendLog("脚本启动失败: ${e.message}")
                 _state.update { it.copy(errorText = e.message ?: "脚本启动失败") }
