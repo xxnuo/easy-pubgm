@@ -235,7 +235,7 @@ public class DisplayDaemonCore {
                             break;
                         }
                         cli.setTcpNoDelay(true);
-                        cli.setSoTimeout(15000);
+                        cli.setSoTimeout(0);
                         Thread worker = new Thread(new Runnable() {
                             @Override
                             public void run() {

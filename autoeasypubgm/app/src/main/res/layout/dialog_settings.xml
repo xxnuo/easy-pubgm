@@ -180,7 +180,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="原版脚本路径（保持不修改）"
+            android:text="脚本路径（自动适配直跑与后台副屏）"
             android:textColor="@color/text_primary"
             android:textSize="13sp"
             android:textStyle="bold" />

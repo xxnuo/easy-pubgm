@@ -24,7 +24,7 @@ var CONFIG = {
     OCR_KEEPALIVE_MS: 20000, // 低于 AutoJS6 30s IDLE_UNBIND_MS，防 HyperOS 后台重连卡死
     SWIPE_SPEED_PX_PER_MS: 1.2,
     DEFAULT_PX_PER_DEG_RATIO: 0.00144, // 3200 宽约 4.61 px/deg
-    SPRINT_CYCLE_MS: 3200,
+    SPRINT_CYCLE_MS: 2000,
     INIT_STARTUP_GRACE_MS: 800,
     SPAWN_EMOTE_ENABLED: true,
     SPAWN_EMOTE_NAME: '打歌舞',
@@ -75,6 +75,415 @@ var RUNTIME = {
     scoreRecordedForMatch: false,
     startupGraceDone: false
 };
+
+var BRIDGE_HOST = '127.0.0.1';
+var BRIDGE_PORT = 28765;
+var VD = {
+    active: false,
+    displayId: -1,
+    width: 0,
+    height: 0,
+    touchBackend: 'a11y',
+    socket: null,
+    dis: null,
+    dos: null,
+    sockLock: new java.util.concurrent.locks.ReentrantLock(),
+    frameBuf: null,
+    frameBufLen: 0,
+    useOfBitmap: true,
+    exited: false,
+    lastStatusText: '',
+    scriptPath: ''
+};
+
+// ============================================================================
+// 1.5 内建双模虚拟屏桥接（自动探测 127.0.0.1:28765，直跑自动回退普通模式）
+// ============================================================================
+function vdCloseSocketQuietly() {
+    try { if (VD.dos) VD.dos.close(); } catch (e) {}
+    try { if (VD.dis) VD.dis.close(); } catch (e2) {}
+    try { if (VD.socket) VD.socket.close(); } catch (e3) {}
+    VD.dos = null;
+    VD.dis = null;
+    VD.socket = null;
+}
+
+function vdResolveScriptPath() {
+    if (VD.scriptPath) return VD.scriptPath;
+    try {
+        if (typeof engines !== 'undefined' && typeof engines.myEngine === 'function') {
+            var src = String(engines.myEngine().getSource() || '');
+            if (src) {
+                VD.scriptPath = src;
+                return src;
+            }
+        }
+    } catch (e) {}
+    return '/storage/emulated/0/Documents/脚本/easypubgmv2.js';
+}
+
+function vdDoHandshakeLocked() {
+    var scriptPath = vdResolveScriptPath();
+    var bytes = new java.lang.String('HELLO ' + scriptPath).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    VD.dos.writeInt(bytes.length);
+    VD.dos.write(bytes);
+    VD.dos.flush();
+    var status = VD.dis.readInt();
+    var bodyLen = VD.dis.readInt();
+    var bodyBytes = allocJavaArray(java.lang.Byte.TYPE, Math.max(0, bodyLen));
+    if (bodyLen > 0) VD.dis.readFully(bodyBytes, 0, bodyLen);
+    var body = String(new java.lang.String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8));
+    if (status !== 0) {
+        throw new Error('HELLO failed status=' + status + ' body=' + body);
+    }
+    var hello = JSON.parse(body);
+    VD.displayId = hello.displayId;
+    VD.width = hello.width || VD.width || 1600;
+    VD.height = hello.height || VD.height || 720;
+    VD.touchBackend = String(hello.touchBackend || 'a11y').toLowerCase();
+    return hello;
+}
+
+function vdEnsureConnectedLocked(connectTimeoutMs, readTimeoutMs) {
+    if (VD.socket && VD.dos && VD.dis && !VD.socket.isClosed()) return;
+    vdCloseSocketQuietly();
+    var s = new java.net.Socket();
+    try {
+        s.setTcpNoDelay(true);
+        s.setSoTimeout(readTimeoutMs || 15000);
+        s.connect(new java.net.InetSocketAddress(BRIDGE_HOST, BRIDGE_PORT), connectTimeoutMs || 4000);
+        VD.socket = s;
+        VD.dis = new java.io.DataInputStream(new java.io.BufferedInputStream(s.getInputStream(), 65536));
+        VD.dos = new java.io.DataOutputStream(new java.io.BufferedOutputStream(s.getOutputStream(), 16384));
+        vdDoHandshakeLocked();
+    } catch (e) {
+        vdCloseSocketQuietly();
+        try { s.close(); } catch (e2) {}
+        throw e;
+    }
+}
+
+function vdSendTextCmd(cmdStr) {
+    for (var attempt = 0; attempt < 2; attempt++) {
+        var needRetrySleep = false;
+        VD.sockLock.lock();
+        try {
+            vdEnsureConnectedLocked(4000, 15000);
+            var bytes = new java.lang.String(cmdStr).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            VD.dos.writeInt(bytes.length);
+            VD.dos.write(bytes);
+            VD.dos.flush();
+            var status = VD.dis.readInt();
+            var bodyLen = VD.dis.readInt();
+            var bodyBytes = allocJavaArray(java.lang.Byte.TYPE, Math.max(0, bodyLen));
+            if (bodyLen > 0) VD.dis.readFully(bodyBytes, 0, bodyLen);
+            var body = String(new java.lang.String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8));
+            return { status: status, body: body };
+        } catch (e) {
+            vdCloseSocketQuietly();
+            if (attempt === 1 || VD.exited || RUNTIME.exiting) throw e;
+            needRetrySleep = true;
+        } finally {
+            VD.sockLock.unlock();
+        }
+        if (needRetrySleep) sleep(100);
+    }
+    return { status: 1, body: 'DISCONNECTED' };
+}
+
+function vdSendLog(msg) {
+    if (!VD.active || VD.exited) return;
+    try {
+        vdSendTextCmd('LOG ' + String(msg).replace(/\r?\n/g, ' '));
+    } catch (e) {}
+}
+
+function vdSendStatus(txt) {
+    if (!VD.active || VD.exited) return;
+    var s = String(txt == null ? '' : txt).replace(/\r?\n/g, ' ');
+    if (s === VD.lastStatusText) return;
+    VD.lastStatusText = s;
+    try {
+        vdSendTextCmd('STATUS ' + s);
+    } catch (e) {}
+}
+
+function vdStopAndExit() {
+    if (VD.exited) return;
+    VD.exited = true;
+    RUNTIME.exiting = true;
+    stopSprintThread();
+    vdCloseSocketQuietly();
+    exit();
+}
+
+function vdWaitIfPausedOrStopped() {
+    while (VD.active && !VD.exited && !RUNTIME.exiting) {
+        var r = null;
+        try {
+            r = vdSendTextCmd('STATE');
+        } catch (e) {
+            sleep(250);
+            continue;
+        }
+        if (r.status === 3) {
+            vdStopAndExit();
+            return false;
+        }
+        if (r.status === 2) {
+            sleep(250);
+            continue;
+        }
+        return true;
+    }
+    return !VD.active;
+}
+
+function vdWrapRgbaToImage(buf, w, h, pixelLen) {
+    if (VD.useOfBitmap) {
+        var bmp = null;
+        try {
+            bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(buf, 0, pixelLen));
+            var wrapped = org.autojs.autojs.core.image.ImageWrapper.ofBitmap(bmp);
+            if (wrapped) return wrapped;
+            bmp.recycle();
+            bmp = null;
+        } catch (e) {
+            if (bmp) {
+                try { bmp.recycle(); } catch (e2) {}
+            }
+            VD.useOfBitmap = false;
+            log('[WARN] ImageWrapper.ofBitmap unavailable, switching to Mat fallback: ' + e);
+        }
+    }
+    var mat = new org.opencv.core.Mat(h, w, org.opencv.core.CvType.CV_8UC4);
+    try {
+        mat.put(0, 0, buf);
+        return images.matToImage(mat);
+    } finally {
+        mat.release();
+    }
+}
+
+function vdGrabFrame() {
+    while (VD.active && !VD.exited && !RUNTIME.exiting) {
+        var paused = false;
+        var stopped = false;
+        var retrySleep = 0;
+        var img = null;
+        VD.sockLock.lock();
+        try {
+            vdEnsureConnectedLocked(4000, 15000);
+            var cmdBytes = new java.lang.String('FRAME').getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            VD.dos.writeInt(cmdBytes.length);
+            VD.dos.write(cmdBytes);
+            VD.dos.flush();
+
+            var status = VD.dis.readInt();
+            var bodyLen = VD.dis.readInt();
+            if (status === 3) {
+                stopped = true;
+            } else if (status === 2) {
+                if (bodyLen > 0) VD.dis.readFully(allocJavaArray(java.lang.Byte.TYPE, bodyLen), 0, bodyLen);
+                paused = true;
+            } else if (status !== 0) {
+                if (bodyLen > 0) VD.dis.readFully(allocJavaArray(java.lang.Byte.TYPE, bodyLen), 0, bodyLen);
+                retrySleep = 150;
+            } else {
+                var w = VD.dis.readInt();
+                var h = VD.dis.readInt();
+                var pixelLen = VD.dis.readInt();
+                if (w <= 0 || h <= 0 || pixelLen !== w * h * 4 || bodyLen !== 12 + pixelLen) {
+                    throw new Error('Malformed FRAME header w=' + w + ' h=' + h + ' len=' + pixelLen);
+                }
+                if (!VD.frameBuf || VD.frameBufLen !== pixelLen) {
+                    VD.frameBuf = allocJavaArray(java.lang.Byte.TYPE, pixelLen);
+                    VD.frameBufLen = pixelLen;
+                }
+                VD.dis.readFully(VD.frameBuf, 0, pixelLen);
+                VD.width = w;
+                VD.height = h;
+                img = vdWrapRgbaToImage(VD.frameBuf, w, h, pixelLen);
+            }
+        } catch (e) {
+            vdCloseSocketQuietly();
+            if (VD.exited || RUNTIME.exiting) break;
+            retrySleep = 300;
+        } finally {
+            VD.sockLock.unlock();
+        }
+
+        if (stopped) {
+            vdStopAndExit();
+            return null;
+        }
+        if (paused) {
+            sleep(250);
+            continue;
+        }
+        if (img) return img;
+        if (retrySleep > 0) {
+            sleep(retrySleep);
+            continue;
+        }
+        return null;
+    }
+    return null;
+}
+
+function vdA11yDispatchPoints(points, durMs) {
+    var svc = auto.service;
+    if (!svc) {
+        throw new Error('无障碍服务未连接 (auto.service == null)');
+    }
+    var w = VD.width || SCREEN.W || 1600;
+    var h = VD.height || SCREEN.H || 720;
+    var GD = android.accessibilityservice.GestureDescription;
+    var Path = android.graphics.Path;
+    var CountDownLatch = java.util.concurrent.CountDownLatch;
+    var TimeUnit = java.util.concurrent.TimeUnit;
+
+    var path = new Path();
+    var x0 = clamp(Math.round(points[0][0]), 1, w - 2);
+    var y0 = clamp(Math.round(points[0][1]), 1, h - 2);
+    path.moveTo(x0, y0);
+    if (points.length === 1) {
+        path.lineTo(clamp(x0 + 1, 1, w - 2), y0);
+    } else {
+        for (var i = 1; i < points.length; i++) {
+            var px = clamp(Math.round(points[i][0]), 1, w - 2);
+            var py = clamp(Math.round(points[i][1]), 1, h - 2);
+            path.lineTo(px, py);
+        }
+    }
+    var dMs = clamp(Math.round(durMs || 65), 10, 60000);
+    var stroke = new GD.StrokeDescription(path, 0, dMs, false);
+    var desc = new GD.Builder().setDisplayId(VD.displayId).addStroke(stroke).build();
+
+    var latch = new CountDownLatch(1);
+    var status = 'timeout';
+    var cb = new android.accessibilityservice.AccessibilityService.GestureResultCallback({
+        onCompleted: function () {
+            status = 'completed';
+            latch.countDown();
+        },
+        onCancelled: function () {
+            status = 'cancelled';
+            latch.countDown();
+        }
+    });
+    var ok = svc.dispatchGesture(desc, cb, null);
+    if (!ok) {
+        log('[WARN] dispatchGesture rejected on displayId=' + VD.displayId);
+        return false;
+    }
+    latch.await(dMs + 2500, TimeUnit.MILLISECONDS);
+    return status === 'completed';
+}
+
+function initVdBridge() {
+    var connected = false;
+    VD.sockLock.lock();
+    try {
+        vdEnsureConnectedLocked(350, 2000);
+        connected = true;
+    } catch (e) {
+        vdCloseSocketQuietly();
+        connected = false;
+    } finally {
+        VD.sockLock.unlock();
+    }
+
+    if (!connected) {
+        VD.active = false;
+        log('[INIT] mode=standalone');
+        return false;
+    }
+
+    VD.active = true;
+    VD.sockLock.lock();
+    try {
+        if (VD.socket) VD.socket.setSoTimeout(15000);
+    } catch (e0) {} finally {
+        VD.sockLock.unlock();
+    }
+
+    if (VD.touchBackend === 'a11y') {
+        auto.waitFor();
+        if (!auto.service) {
+            toastLog('请先开启 AutoJS6 无障碍服务');
+            throw new Error('无障碍服务未开启');
+        }
+    }
+
+    events.on('exit', function () {
+        if (VD.active && !VD.exited) {
+            VD.exited = true;
+            try { vdSendTextCmd('BYE'); } catch (e) {}
+            vdCloseSocketQuietly();
+        }
+    });
+
+    log('[INIT] mode=virtual_display id=' + VD.displayId + ' ' + VD.width + 'x' + VD.height + ' touch=' + VD.touchBackend);
+    vdSendLog('connected displayId=' + VD.displayId + ' ' + VD.width + 'x' + VD.height + ' touch=' + VD.touchBackend);
+    vdSendStatus('[0][-] 虚拟屏直连成功，正在初始化...');
+    return true;
+}
+
+function doPress(x, y, durMs) {
+    if (!VD.active) {
+        press(x, y, durMs);
+        return true;
+    }
+    if (!vdWaitIfPausedOrStopped()) return false;
+    var w = VD.width || SCREEN.W || 1600;
+    var h = VD.height || SCREEN.H || 720;
+    var tx = clamp(Math.round(x), 1, w - 2);
+    var ty = clamp(Math.round(y), 1, h - 2);
+    var d = clamp(Math.round(durMs || 65), 10, 30000);
+    if (VD.touchBackend === 'a11y') {
+        return vdA11yDispatchPoints([[tx, ty]], d);
+    }
+    var r = vdSendTextCmd('TAP ' + tx + ' ' + ty + ' ' + d);
+    if (r.status === 3) {
+        vdStopAndExit();
+        return false;
+    }
+    return r.status === 0;
+}
+
+function doGesture(durMs) {
+    if (!VD.active) {
+        gesture.apply(null, arguments);
+        return true;
+    }
+    if (!vdWaitIfPausedOrStopped()) return false;
+    var w = VD.width || SCREEN.W || 1600;
+    var h = VD.height || SCREEN.H || 720;
+    var pts = [];
+    for (var i = 1; i < arguments.length; i++) {
+        var p = arguments[i];
+        if (p && p.length >= 2) {
+            pts.push([clamp(Math.round(p[0]), 1, w - 2), clamp(Math.round(p[1]), 1, h - 2)]);
+        }
+    }
+    if (pts.length < 2) return false;
+    var d = clamp(Math.round(durMs || 300), 15, 30000);
+    if (VD.touchBackend === 'a11y') {
+        return vdA11yDispatchPoints(pts, d);
+    }
+    var parts = ['PATH', d, pts.length];
+    for (var j = 0; j < pts.length; j++) {
+        parts.push(pts[j][0], pts[j][1]);
+    }
+    var r = vdSendTextCmd(parts.join(' '));
+    if (r.status === 3) {
+        vdStopAndExit();
+        return false;
+    }
+    return r.status === 0;
+}
 
 // ============================================================================
 // 2. 基础工具函数
@@ -191,25 +600,30 @@ function flushMatchTelemetry() {
 // 3. 悬浮窗与日志（左下角安全窄条，绝不遮挡顶部指南针/开始/摇杆/结算）
 // ============================================================================
 function initFloaty() {
-    var xml =
-        '<frame w="*" h="auto" gravity="left|center_vertical">' +
-        '  <card w="auto" h="auto" cardCornerRadius="8dp" cardBackgroundColor="#99000000" contentPadding="6dp">' +
-        '    <text id="statusText" w="auto" text="初始化中..." textSize="11sp" textColor="#FFFFFF" singleLine="true" />' +
-        '  </card>' +
-        '</frame>';
+    if (!VD.active) {
+        var xml =
+            '<frame w="*" h="auto" gravity="left|center_vertical">' +
+            '  <card w="auto" h="auto" cardCornerRadius="8dp" cardBackgroundColor="#99000000" contentPadding="6dp">' +
+            '    <text id="statusText" w="auto" text="初始化中..." textSize="11sp" textColor="#FFFFFF" singleLine="true" />' +
+            '  </card>' +
+            '</frame>';
 
-    try {
-        RUNTIME.window = floaty.rawWindow(xml);
-        RUNTIME.window.setTouchable(false);
-        var fw = Math.round(SCREEN.W * 0.30);
-        RUNTIME.window.setSize(fw, -2);
-        var fx = Math.round(SCREEN.W * 0.01);
-        var fy = Math.round(SCREEN.H * 0.92);
-        RUNTIME.window.setPosition(fx, fy);
-        log('[INIT] floaty ready at (' + fx + ',' + fy + ') w=' + fw);
-    } catch (e) {
-        log('[WARN] floaty init failed: ' + e);
+        try {
+            RUNTIME.window = floaty.rawWindow(xml);
+            RUNTIME.window.setTouchable(false);
+            var fw = Math.round(SCREEN.W * 0.30);
+            RUNTIME.window.setSize(fw, -2);
+            var fx = Math.round(SCREEN.W * 0.01);
+            var fy = Math.round(SCREEN.H * 0.92);
+            RUNTIME.window.setPosition(fx, fy);
+            log('[INIT] floaty ready at (' + fx + ',' + fy + ') w=' + fw);
+        } catch (e) {
+            log('[WARN] floaty init failed: ' + e);
+            RUNTIME.window = null;
+        }
+    } else {
         RUNTIME.window = null;
+        log('[INIT] virtual display mode: floaty skipped');
     }
 
     events.on('exit', function () {
@@ -242,6 +656,9 @@ function tip(msg) {
                 }
             });
         }
+        if (VD.active) {
+            vdSendStatus(full);
+        }
         log(full);
     }
 }
@@ -253,10 +670,43 @@ function calibKey() {
     return 'profile_' + SCREEN.W + 'x' + SCREEN.H;
 }
 
+function findReferencePxPerDeg(targetW) {
+    var refs = [
+        { key: 'profile_3200x1440', w: 3200 },
+        { key: 'profile_2400x1080', w: 2400 },
+        { key: 'profile_1920x864', w: 1920 }
+    ];
+    for (var i = 0; i < refs.length; i++) {
+        var r = refs[i];
+        if (r.w <= targetW) continue;
+        var rawRef = CALIB_STORE.get(r.key, null);
+        if (rawRef && rawRef.camera && rawRef.camera.samples >= 10 &&
+            rawRef.camera.turnSign === 1 && rawRef.camera.pxPerDeg > 0) {
+            return {
+                pxPerDeg: rawRef.camera.pxPerDeg * (targetW / r.w),
+                refW: r.w
+            };
+        }
+    }
+    return null;
+}
+
 function loadCalib() {
     var raw = CALIB_STORE.get(calibKey(), null);
     if (raw && raw.version === CONFIG.CALIB_VERSION && raw.w === SCREEN.W && raw.h === SCREEN.H) {
         CALIB = raw;
+        if (CALIB.camera && CALIB.camera.turnSign < 0) {
+            var oldSign = CALIB.camera.turnSign;
+            var oldPx = CALIB.camera.pxPerDeg;
+            var ref = findReferencePxPerDeg(SCREEN.W);
+            CALIB.camera.turnSign = 1;
+            CALIB.camera.samples = 0;
+            CALIB.camera.pxPerDeg = ref ? ref.pxPerDeg : (SCREEN.W * CONFIG.DEFAULT_PX_PER_DEG_RATIO);
+            saveCalib();
+            log('[CALIB] healed poisoned ' + calibKey() + ' turnSign=' + oldSign + ' -> 1 pxPerDeg=' +
+                oldPx + ' -> ' + CALIB.camera.pxPerDeg.toFixed(4) +
+                (ref ? (' (ref ' + ref.refW + 'w)') : ' (default ratio)'));
+        }
         log('[CALIB] loaded ' + calibKey() + ': ' + JSON.stringify({
             minimap: CALIB.minimap ? true : false,
             fullMap: CALIB.fullMap ? true : false,
@@ -264,9 +714,12 @@ function loadCalib() {
             emoteBtn: CALIB.emoteBtn ? true : false,
             emoteTarget: CALIB.emoteTarget ? CALIB.emoteTarget.name : null,
             leaveBtn: CALIB.leaveBtn ? true : false,
+            diveBtn: CALIB.diveBtn ? true : false,
             camera: CALIB.camera ? CALIB.camera : null
         }));
     } else {
+        var initRef = findReferencePxPerDeg(SCREEN.W);
+        var initPxPerDeg = initRef ? initRef.pxPerDeg : (SCREEN.W * CONFIG.DEFAULT_PX_PER_DEG_RATIO);
         CALIB = {
             version: CONFIG.CALIB_VERSION,
             w: SCREEN.W,
@@ -279,7 +732,7 @@ function loadCalib() {
             leaveBtn: null,
             diveBtn: null,
             camera: {
-                pxPerDeg: SCREEN.W * CONFIG.DEFAULT_PX_PER_DEG_RATIO,
+                pxPerDeg: initPxPerDeg,
                 turnSign: 1,
                 samples: 0
             },
@@ -288,7 +741,9 @@ function loadCalib() {
             }
         };
         saveCalib();
-        log('[CALIB] initialized fresh profile for ' + calibKey());
+        log('[CALIB] initialized fresh profile for ' + calibKey() +
+            ' pxPerDeg=' + initPxPerDeg.toFixed(4) +
+            (initRef ? (' (ref ' + initRef.refW + 'w)') : ' (default ratio)'));
     }
 }
 
@@ -315,6 +770,18 @@ function updateScreenDims(img) {
 }
 
 function safeCapture() {
+    if (VD.active) {
+        for (var vAttempt = 0; vAttempt < 3; vAttempt++) {
+            var vImg = vdGrabFrame();
+            if (vImg && vImg.width > 0 && vImg.height > 0) {
+                updateScreenDims(vImg);
+                return vImg;
+            }
+            if (VD.exited || RUNTIME.exiting) return null;
+            sleep(120);
+        }
+        return null;
+    }
     for (var attempt = 0; attempt < 3; attempt++) {
         try {
             var img = images.captureScreen();
@@ -378,16 +845,20 @@ function cvtSourceMatToBgr(srcMat, dstBgr) {
 }
 
 function initOpenCvAndCapture() {
-    auto.waitFor();
-    var ok = false;
-    try {
-        ok = images.requestScreenCapture();
-    } catch (e) {
-        log('[WARN] requestScreenCapture first try: ' + e);
-    }
-    if (!ok) {
-        sleep(400);
-        images.requestScreenCapture();
+    if (!VD.active) {
+        auto.waitFor();
+        var ok = false;
+        try {
+            ok = images.requestScreenCapture();
+        } catch (e) {
+            log('[WARN] requestScreenCapture first try: ' + e);
+        }
+        if (!ok) {
+            sleep(400);
+            images.requestScreenCapture();
+        }
+    } else {
+        log('[INIT] virtual display mode: requestScreenCapture skipped');
     }
 
     var t0 = nowMs();
@@ -463,7 +934,7 @@ function initOcrEngines() {
     }
 
     var switchedForWarmup = false;
-    if (selfPkg && origPkg !== selfPkg) {
+    if (!VD.active && selfPkg && origPkg !== selfPkg) {
         try {
             log('[INIT] foregrounding AutoJS6 briefly for HyperOS RapidOCR warmup (from ' + origPkg + ')');
             app.launchPackage(selfPkg);
@@ -505,7 +976,7 @@ function initOcrEngines() {
 
     log('[INIT] ocr engine=' + (OCR_CTX.useRapid ? 'rapid' : 'default'));
 
-    if (switchedForWarmup || (selfPkg && origPkg === selfPkg)) {
+    if (!VD.active && (switchedForWarmup || (selfPkg && origPkg === selfPkg))) {
         var targetPkg = (origPkg && origPkg !== selfPkg) ? origPkg : CONFIG.PUBGM_PKG;
         try {
             if (targetPkg === CONFIG.PUBGM_PKG && !app.getAppName(targetPkg)) {
@@ -550,19 +1021,57 @@ function detectText(img, opts) {
     opts = opts || {};
     var region = opts.region ? clampRegion(opts.region, img.width, img.height) : null;
     var raw = null;
+    var useUpscale = !!(opts.upscaleForLowRes && region && SCREEN.H > 0 && SCREEN.H < 1100);
+    var clipImg = null;
+    var upImg = null;
+    var scaleX = 1.0;
+    var scaleY = 1.0;
 
     try {
-        if (OCR_CTX.useRapid) {
-            var rOpts = { maxSideLen: opts.maxSideLen || 640 };
-            if (region) rOpts.region = region;
-            raw = ocr.rapid.detect(img, rOpts);
-        } else {
-            raw = region ? ocr.detect(img, { region: region }) : ocr.detect(img);
+        if (useUpscale && OCR_CTX.useRapid) {
+            try {
+                if (typeof images.clip === 'function' && typeof images.scale === 'function') {
+                    clipImg = images.clip(img, region[0], region[1], region[2], region[3]);
+                    upImg = images.scale(clipImg, 2, 2);
+                } else {
+                    var subU = img.mat.submat(new CV.Rect(region[0], region[1], region[2], region[3]));
+                    var dstU = new CV.Mat();
+                    try {
+                        CV.Imgproc.resize(subU, dstU, new CV.Size(region[2] * 2, region[3] * 2), 0, 0, CV.Imgproc.INTER_CUBIC);
+                        upImg = images.matToImage(dstU);
+                    } finally {
+                        releaseMats([dstU, subU]);
+                    }
+                }
+                if (upImg && upImg.width > 0 && upImg.height > 0) {
+                    scaleX = upImg.width / region[2];
+                    scaleY = upImg.height / region[3];
+                    var uMaxSide = Math.max(opts.maxSideLen || 960, upImg.width, upImg.height);
+                    raw = ocr.rapid.detect(upImg, { maxSideLen: uMaxSide });
+                } else {
+                    useUpscale = false;
+                }
+            } catch (eUp) {
+                log('[WARN] upscaleForLowRes fallback: ' + eUp);
+                useUpscale = false;
+            }
+        }
+        if (!useUpscale || raw === null) {
+            if (OCR_CTX.useRapid) {
+                var rOpts = { maxSideLen: opts.maxSideLen || 640 };
+                if (region) rOpts.region = region;
+                raw = ocr.rapid.detect(img, rOpts);
+            } else {
+                raw = region ? ocr.detect(img, { region: region }) : ocr.detect(img);
+            }
         }
         OCR_CTX.lastCallAt = nowMs();
     } catch (e) {
         log('[WARN] detectText error: ' + e);
         return [];
+    } finally {
+        safeRecycle(upImg);
+        safeRecycle(clipImg);
     }
 
     if (!raw || !raw.length) return [];
@@ -577,6 +1086,14 @@ function detectText(img, opts) {
         // 全局过滤脚本自身悬浮窗文本（含 "][" 或坐标落于左下角悬浮窗窄条内），防自点套娃 (#57)
         if (lbl.indexOf('][') !== -1) continue;
         var b = item.bounds || null;
+        if (useUpscale && b && region) {
+            b = {
+                left: region[0] + Math.round(b.left / scaleX),
+                top: region[1] + Math.round(b.top / scaleY),
+                right: region[0] + Math.round(b.right / scaleX),
+                bottom: region[1] + Math.round(b.bottom / scaleY)
+            };
+        }
         if (isFullFrame && b) {
             var cx = (b.left + b.right) * 0.5;
             var cy = (b.top + b.bottom) * 0.5;
@@ -638,7 +1155,7 @@ function clickPoint(x, y, opts) {
     var clickTime = (typeof opts.clickTime === 'number') ? opts.clickTime : 65;
     var cx = clamp(Math.round(x + randRange(-maxOffset, maxOffset)), 2, SCREEN.W - 2);
     var cy = clamp(Math.round(y + randRange(-maxOffset, maxOffset)), 2, SCREEN.H - 2);
-    press(cx, cy, clickTime);
+    doPress(cx, cy, clickTime);
     return { x: cx, y: cy };
 }
 
@@ -656,7 +1173,7 @@ function clickMatch(match, opts) {
     var tx = clamp(Math.round(cx + randRange(-ox, ox)), 2, SCREEN.W - 2);
     var ty = clamp(Math.round(cy + randRange(-oy, oy)), 2, SCREEN.H - 2);
     var clickTime = (typeof opts.clickTime === 'number') ? opts.clickTime : 65;
-    press(tx, ty, clickTime);
+    doPress(tx, ty, clickTime);
     return true;
 }
 
@@ -1355,7 +1872,7 @@ function detectYellowSprintDisk(img, roi) {
         stats.get(0, 0, statArr);
         cents.get(0, 0, centArr);
 
-        var minArea = Math.max(120, Math.round(SCREEN.W * SCREEN.H * 0.00008));
+        var minArea = Math.max(40, Math.round(SCREEN.W * SCREEN.H * 0.00008));
         var best = null;
         for (var i = 1; i < numL; i++) {
             var bw = statArr[i * 5 + 2];
@@ -1411,7 +1928,7 @@ function calibrateJoystickOnSpawn() {
         var jy = Math.round(SCREEN.H * probes[i][1]);
         var sy = Math.round(Math.max(SCREEN.H * 0.18, jy - SCREEN.H * 0.38));
 
-        gesture(900, [jx, jy], [jx, sy]);
+        doGesture(900, [jx, jy], [jx, sy]);
         sleep(180);
 
         var img = safeCapture();
@@ -1471,6 +1988,7 @@ function buildEnhancedCompassImage(img, roi) {
     var highV = new CV.Mat();
     var binMat = null;
     var closedMat = new CV.Mat();
+    var upsampledMat = null;
     var kernel = null;
     var rgbaMat = new CV.Mat();
     var sMat = null;
@@ -1486,7 +2004,8 @@ function buildEnhancedCompassImage(img, roi) {
         sMat = channels.get(1);
         vMat = channels.get(2);
 
-        CV.Imgproc.GaussianBlur(vMat, blurV, new CV.Size(21, 21), 0);
+        var blurK = Math.max(9, Math.round(SCREEN.H * 0.015) | 1);
+        CV.Imgproc.GaussianBlur(vMat, blurV, new CV.Size(blurK, blurK), 0);
         CV.Core.subtract(vMat, blurV, highV);
 
         var rows = r[3];
@@ -1512,13 +2031,19 @@ function buildEnhancedCompassImage(img, roi) {
 
         binMat = new CV.Mat(rows, cols, CV.CvType.CV_8UC1);
         binMat.put(0, 0, outArr);
-        kernel = CV.Imgproc.getStructuringElement(CV.Imgproc.MORPH_RECT, new CV.Size(2, 2));
-        CV.Imgproc.morphologyEx(binMat, closedMat, CV.Imgproc.MORPH_CLOSE, kernel);
-        CV.Imgproc.cvtColor(closedMat, rgbaMat, CV.Imgproc.COLOR_GRAY2RGBA);
+        if (SCREEN.H < 1000) {
+            upsampledMat = new CV.Mat();
+            CV.Imgproc.resize(binMat, upsampledMat, new CV.Size(cols * 2, rows * 2), 0, 0, CV.Imgproc.INTER_CUBIC);
+            CV.Imgproc.cvtColor(upsampledMat, rgbaMat, CV.Imgproc.COLOR_GRAY2RGBA);
+        } else {
+            kernel = CV.Imgproc.getStructuringElement(CV.Imgproc.MORPH_RECT, new CV.Size(2, 2));
+            CV.Imgproc.morphologyEx(binMat, closedMat, CV.Imgproc.MORPH_CLOSE, kernel);
+            CV.Imgproc.cvtColor(closedMat, rgbaMat, CV.Imgproc.COLOR_GRAY2RGBA);
+        }
 
         return images.matToImage(rgbaMat);
     } finally {
-        releaseMats([rgbaMat, kernel, closedMat, binMat, highV, blurV, vMat, sMat, hMat, hsv, bgr, sub]);
+        releaseMats([rgbaMat, upsampledMat, kernel, closedMat, binMat, highV, blurV, vMat, sMat, hMat, hsv, bgr, sub]);
     }
 }
 
@@ -1552,7 +2077,7 @@ function readCompassHeading(img) {
     var enhCenter = null;
     try {
         enhCenter = buildEnhancedCompassImage(img, centerRoi);
-        var res = detectText(enhCenter, { maxSideLen: 320 });
+        var res = detectText(enhCenter, { maxSideLen: Math.max(320, enhCenter.width) });
         for (var i = 0; i < res.length; i++) {
             var deg = parseCompassToken(res[i].label);
             if (deg !== null) return deg;
@@ -1568,25 +2093,29 @@ function readCompassHeading(img) {
     var enhWide = null;
     try {
         enhWide = buildEnhancedCompassImage(img, wideRoi);
-        var wRes = detectText(enhWide, { tier: 'fast' });
+        var wRes = detectText(enhWide, { maxSideLen: Math.max(640, enhWide.width) });
         var ticks = [];
         var centerXInCrop = wideRoi[2] * 0.5;
+        var invScale = wideRoi[2] / Math.max(1, enhWide.width);
         for (var j = 0; j < wRes.length; j++) {
             if (!wRes[j].bounds) continue;
             var ang = parseCompassToken(wRes[j].label);
             if (ang === null) continue;
-            var tx = (wRes[j].bounds.left + wRes[j].bounds.right) * 0.5;
+            var tx = ((wRes[j].bounds.left + wRes[j].bounds.right) * 0.5) * invScale;
             ticks.push({ x: tx, deg: ang });
         }
+
+        var minTickDx = Math.max(12, Math.round(SCREEN.W * 0.008));
+        var maxSlope = 0.45 * (3200.0 / Math.max(640, SCREEN.W));
 
         if (ticks.length >= 2) {
             var slopes = [];
             for (var a = 0; a < ticks.length; a++) {
                 for (var b = a + 1; b < ticks.length; b++) {
                     var dx = ticks[b].x - ticks[a].x;
-                    if (Math.abs(dx) < 25) continue;
+                    if (Math.abs(dx) < minTickDx) continue;
                     var sl = wrap180(ticks[b].deg - ticks[a].deg) / dx;
-                    if (sl > 0.03 && sl < 0.45) {
+                    if (sl > 0.03 && sl < maxSlope) {
                         slopes.push(sl);
                     }
                 }
@@ -1625,7 +2154,8 @@ function swipeCameraHorizontal(dxPx) {
     var maxX = Math.round(SCREEN.W * 0.90);
     var maxSpan = maxX - minX;
     var clippedDx = clamp(Math.round(dxPx), -maxSpan, maxSpan);
-    if (Math.abs(clippedDx) < 12) return 0;
+    var minClippedDx = Math.max(6, Math.round(SCREEN.W * 0.004));
+    if (Math.abs(clippedDx) < minClippedDx) return 0;
 
     var x1, x2;
     if (clippedDx < 0) {
@@ -1636,25 +2166,26 @@ function swipeCameraHorizontal(dxPx) {
         x2 = clamp(x1 + clippedDx, minX, maxX);
     }
     var actualDx = x2 - x1;
-    var dur = clamp(Math.round(Math.abs(actualDx) / CONFIG.SWIPE_SPEED_PX_PER_MS), 180, 520);
-    gesture(dur, [x1, y], [x2, y]);
+    var swipeSpeed = Math.max(0.3, SCREEN.W * 0.000375);
+    var dur = clamp(Math.round(Math.abs(actualDx) / swipeSpeed), 180, 520);
+    doGesture(dur, [x1, y], [x2, y]);
     return actualDx;
 }
 
 function lookUp() {
     // 真机 3 秒对照实测（#41）：右屏手指向上滑 = 抬头看天空（平飞滑翔）；双击上滑兼容低垂直灵敏度
     var x = Math.round(SCREEN.W * 0.82);
-    gesture(320, [x, Math.round(SCREEN.H * 0.84)], [x, Math.round(SCREEN.H * 0.36)]);
+    doGesture(320, [x, Math.round(SCREEN.H * 0.84)], [x, Math.round(SCREEN.H * 0.36)]);
     sleep(70);
-    gesture(320, [x, Math.round(SCREEN.H * 0.84)], [x, Math.round(SCREEN.H * 0.36)]);
+    doGesture(320, [x, Math.round(SCREEN.H * 0.84)], [x, Math.round(SCREEN.H * 0.36)]);
 }
 
 function lookDown() {
     // 真机 3 秒对照实测（#41）：右屏手指向下滑 = 低头看地面（234 km/h 垂直俯冲速降）
     var x = Math.round(SCREEN.W * 0.82);
-    gesture(300, [x, Math.round(SCREEN.H * 0.40)], [x, Math.round(SCREEN.H * 0.84)]);
+    doGesture(300, [x, Math.round(SCREEN.H * 0.40)], [x, Math.round(SCREEN.H * 0.84)]);
     sleep(80);
-    gesture(300, [x, Math.round(SCREEN.H * 0.40)], [x, Math.round(SCREEN.H * 0.84)]);
+    doGesture(300, [x, Math.round(SCREEN.H * 0.40)], [x, Math.round(SCREEN.H * 0.84)]);
 }
 
 function turnToHeading(targetDeg, opts) {
@@ -1665,6 +2196,10 @@ function turnToHeading(targetDeg, opts) {
     if (!cam || !cam.pxPerDeg || cam.pxPerDeg <= 0) {
         cam = { pxPerDeg: SCREEN.W * CONFIG.DEFAULT_PX_PER_DEG_RATIO, turnSign: 1, samples: 0 };
         CALIB.camera = cam;
+    }
+    if (cam.turnSign !== 1) {
+        cam.turnSign = 1;
+        saveCalib();
     }
 
     var hCur = null;
@@ -1684,7 +2219,8 @@ function turnToHeading(targetDeg, opts) {
             log('[NAV] compass unreadable, open-loop turn ' + fbErr.toFixed(1) + ' deg');
             var rem = cam.turnSign * fbErr * cam.pxPerDeg;
             var maxStroke = SCREEN.W * 0.28;
-            while (Math.abs(rem) > 15) {
+            var minOpenRem = Math.max(8, Math.round(SCREEN.W * 0.005));
+            while (Math.abs(rem) > minOpenRem) {
                 var chunk = clamp(rem, -maxStroke, maxStroke);
                 swipeCameraHorizontal(chunk);
                 rem -= chunk;
@@ -1694,6 +2230,7 @@ function turnToHeading(targetDeg, opts) {
         return false;
     }
 
+    var minObsDx = Math.max(18, Math.round(SCREEN.W * 0.0125));
     for (var step = 0; step < maxSteps; step++) {
         var err = wrap180(targetDeg - hCur);
         if (Math.abs(err) <= tol) {
@@ -1719,23 +2256,23 @@ function turnToHeading(targetDeg, opts) {
         if (hNext === null) break;
 
         var obsDTheta = wrap180(hNext - hCur);
-        if (Math.abs(obsDTheta) >= 10 && Math.abs(actualDx) >= 40) {
+        if (Math.abs(obsDTheta) >= 10 && Math.abs(actualDx) >= minObsDx) {
             var obsSign = (obsDTheta * actualDx >= 0) ? 1 : -1;
-            if (cam.samples === 0 && obsSign !== cam.turnSign) {
-                cam.turnSign = obsSign;
-                log('[CALIB] updated turnSign=' + cam.turnSign);
-            }
-            var obsPxPerDeg = Math.abs(actualDx) / Math.abs(obsDTheta);
-            if (obsPxPerDeg >= SCREEN.W * 0.0003 && obsPxPerDeg <= SCREEN.W * 0.006) {
-                if (cam.samples === 0) {
-                    cam.pxPerDeg = obsPxPerDeg;
-                } else {
-                    var relDiff = Math.abs(obsPxPerDeg - cam.pxPerDeg) / Math.max(0.1, cam.pxPerDeg);
-                    var alpha = (relDiff > 0.25) ? 0.50 : 0.35;
-                    cam.pxPerDeg = cam.pxPerDeg * (1.0 - alpha) + obsPxPerDeg * alpha;
+            if (obsSign === 1) {
+                var obsPxPerDeg = Math.abs(actualDx) / Math.abs(obsDTheta);
+                if (obsPxPerDeg >= SCREEN.W * 0.0005 && obsPxPerDeg <= SCREEN.W * 0.004) {
+                    if (cam.samples === 0) {
+                        cam.pxPerDeg = obsPxPerDeg;
+                    } else {
+                        var relDiff = Math.abs(obsPxPerDeg - cam.pxPerDeg) / Math.max(0.1, cam.pxPerDeg);
+                        var alpha = (relDiff > 0.25) ? 0.50 : 0.35;
+                        cam.pxPerDeg = cam.pxPerDeg * (1.0 - alpha) + obsPxPerDeg * alpha;
+                    }
+                    cam.samples++;
+                    saveCalib();
                 }
-                cam.samples++;
-                saveCalib();
+            } else {
+                log('[CALIB] ignored negative obsSign sample (actualDx=' + actualDx + ' dTheta=' + obsDTheta.toFixed(1) + ')');
             }
         } else if (Math.abs(obsDTheta) < 3) {
             log('[NAV] swipe produced minimal turn (' + hCur + '->' + hNext + '), waiting 250ms');
@@ -2165,7 +2702,7 @@ function maskOutMapUiOverlays(maskMat) {
 
 function segmentDeepWater(mapBgr320, erodeRadius) {
     var S = mapBgr320.rows();
-    var rErode = (typeof erodeRadius === 'number') ? erodeRadius : 6;
+    var rErode = (typeof erodeRadius === 'number') ? erodeRadius : 5;
     var hsv = new CV.Mat();
     var rawWater = new CV.Mat();
     var water = new CV.Mat();
@@ -2212,10 +2749,10 @@ function segmentDeepWater(mapBgr320, erodeRadius) {
             var sMed = medianInt(bS);
             var vMed = medianInt(bV);
             loH = Math.max(78, hMed - 18);
-            loS = Math.max(28, sMed - 65);
+            loS = Math.max(28, sMed - 80);
             loV = Math.max(25, vMed - 55);
             hiH = Math.min(138, hMed + 18);
-            hiV = Math.min(235, vMed + 65);
+            hiV = Math.min(235, Math.max(135, vMed + 80));
         }
 
         CV.Core.inRange(hsv, new CV.Scalar(loH, loS, loV), new CV.Scalar(hiH, hiS, hiV), rawWater);
@@ -2716,7 +3253,7 @@ function findBestOpenSeaRay(waterBytes, S, x0, y0) {
         if (lastWater) {
             var clr = (dLastLand < 0.0) ? 0.0 : dLastLand;
             var sp = dEnd - clr;
-            if (sp >= 10.0) {
+            if (sp >= 4.0) {
                 valid[i] = true;
                 clearD[i] = clr;
                 spanD[i] = sp;
@@ -3051,7 +3588,7 @@ function startSprintThread() {
                 // 垂直折返高位多点路径：前 ~0.3s 冲过满速阈值，剩余 90% 时长全程保持 100% 正前满速且零侧偏
                 var rx = clamp(Math.round(jx + randRange(-5, 5)), 10, SCREEN.W - 10);
                 var ry = clamp(Math.round(jy + randRange(-5, 5)), 10, SCREEN.H - 10);
-                gesture(
+                doGesture(
                     CONFIG.SPRINT_CYCLE_MS,
                     [rx, ry],
                     [rx, topY], [rx, midY],
@@ -3218,8 +3755,8 @@ function handleDetect() {
             }
             return STATE.LOBBY;
         }
-        var actRes = detectText(img, { region: actRoi, maxSideLen: 480 });
-        if (findMatch(actRes, '下潜|上浮')) {
+        var wRes = detectWaterButtons(img, actRoi);
+        if (wRes.diveHit || wRes.floatHit) {
             log('[STATE] DETECT -> DIVING (' + (nowMs() - t0) + 'ms)');
             return STATE.DIVING;
         }
@@ -3450,8 +3987,8 @@ function hasPositiveAirborneHud(img) {
     var airRes = detectText(img, { region: airRoi, tier: 'fast' });
     if (findMatch(airRes, '海拔|千米|开伞')) return true;
     var actRoi = normRegion(0.65, 0.50, 0.35, 0.45);
-    var actRes = detectText(img, { region: actRoi, tier: 'fast' });
-    if (findMatch(actRes, '开伞|下潜|上浮')) return true;
+    var wRes = detectWaterButtons(img, actRoi);
+    if (wRes.diveHit || wRes.floatHit || findMatch(wRes.raw, '开伞')) return true;
     return false;
 }
 
@@ -3496,7 +4033,7 @@ function handleOnPlane() {
                 try {
                     mapProfile = detectMapProfile(img1, mapMeta.roi);
                     map1 = extractMapMat320(img1, mapMeta.roi);
-                    deepWater = segmentDeepWater(map1, 6);
+                    deepWater = segmentDeepWater(map1, 5);
                     var dwRatio = CV.Core.countNonZero(deepWater) / (CONFIG.MAP_WORK_SIZE * CONFIG.MAP_WORK_SIZE);
                     if (dwRatio > 0.65) {
                         log('[WARN] abnormally high deepWater=' + (dwRatio * 100).toFixed(1) + '%');
@@ -3539,6 +4076,9 @@ function handleOnPlane() {
                     plan = planMinTimeWaterJump(deepWater, fl1, mapProfile);
                     RUNTIME.activePlan = plan;
                     log('[MAP] plan: mode=' + plan.mode + ' planeHdg=' + fl1.headingDeg.toFixed(1) +
+                        ' L=' + fl1.L.toFixed(1) +
+                        ' pStart=(' + fl1.pStart[0].toFixed(0) + ',' + fl1.pStart[1].toFixed(0) + ')->pEnd=(' +
+                        fl1.pEnd[0].toFixed(0) + ',' + fl1.pEnd[1].toFixed(0) + ')' +
                         ' sNow=' + (plan.sNow || 0).toFixed(1) + ' sStar=' + plan.sStar.toFixed(1) +
                         ' dist=' + plan.distPx.toFixed(1) + 'px effDist=' + (plan.effDistPx || 0).toFixed(1) +
                         'px clearDist=' + (plan.clearDistPx || 0).toFixed(1) + 'px openSeaSpan=' + (plan.openSeaSpan || 0).toFixed(1) +
@@ -3572,6 +4112,7 @@ function handleOnPlane() {
         : 0;
     var airborneStreak = 0;
     var pollIdx = 0;
+    var lastWaitTipAt = 0;
 
     while (!RUNTIME.exiting && nowMs() < hardCap) {
         var jImg = safeCapture();
@@ -3587,11 +4128,18 @@ function handleOnPlane() {
                 airborneStreak = 0;
                 if (firstLeaveAt === 0) {
                     firstLeaveAt = nowMs();
+                    lastWaitTipAt = firstLeaveAt;
                     hardCap = Math.max(hardCap, firstLeaveAt + waitAfterLeaveMs + 12000);
                     if (waitAfterLeaveMs > 0) {
                         log('[PLANE] LEAVE appeared at pStart, waiting ' + (waitAfterLeaveMs / 1000.0).toFixed(1) +
                             's for sStar=' + plan.sStar.toFixed(1));
                         tip('等机 ' + (waitAfterLeaveMs / 1000.0).toFixed(1) + 's 后跳伞');
+                    }
+                } else if (waitAfterLeaveMs > 0 && nowMs() - lastWaitTipAt >= 2000) {
+                    var remainMs = Math.max(0, waitAfterLeaveMs - (nowMs() - firstLeaveAt));
+                    if (remainMs > 0) {
+                        lastWaitTipAt = nowMs();
+                        tip('等机 ' + (remainMs / 1000.0).toFixed(1) + 's 后跳伞');
                     }
                 }
 
@@ -3689,18 +4237,11 @@ function handleFlying() {
 
         var nextState = null;
         try {
-            var actRes = detectText(img, { region: actRoi, tier: 'fast' });
-            var diveHit = findMatch(actRes, '下潜');
-            var floatHit = findMatch(actRes, '上浮');
+            var wRes = detectWaterButtons(img, actRoi);
+            var diveHit = wRes.diveHit;
+            var floatHit = wRes.floatHit;
 
             if (diveHit || floatHit) {
-                if (diveHit && diveHit.bounds) {
-                    CALIB.diveBtn = {
-                        nx: ((diveHit.bounds.left + diveHit.bounds.right) * 0.5) / SCREEN.W,
-                        ny: ((diveHit.bounds.top + diveHit.bounds.bottom) * 0.5) / SCREEN.H
-                    };
-                    saveCalib();
-                }
                 log('[FLY] water detected (dive=' + (!!diveHit) + ', float=' + (!!floatHit) + ') -> DIVING');
                 nextState = STATE.DIVING;
             } else {
@@ -3732,11 +4273,79 @@ function handleFlying() {
     return STATE.DETECT;
 }
 
-function unlockSprintJoystick(jc) {
+function detectWaterButtons(img, actRoi) {
+    var roi = actRoi || normRegion(0.65, 0.50, 0.35, 0.45);
+    var raw = detectText(img, { region: roi, maxSideLen: 960, upscaleForLowRes: true });
+    var diveHit = findMatch(raw, '下潜');
+    var floatHit = findMatch(raw, '上浮');
+    if (diveHit && diveHit.bounds) {
+        CALIB.diveBtn = {
+            nx: ((diveHit.bounds.left + diveHit.bounds.right) * 0.5) / SCREEN.W,
+            ny: ((diveHit.bounds.top + diveHit.bounds.bottom) * 0.5) / SCREEN.H
+        };
+        saveCalib();
+    }
+    return { diveHit: diveHit, floatHit: floatHit, raw: raw };
+}
+
+function isSprintLocked(img, blRoi) {
+    if (!img) return false;
+    var roi = blRoi || normRegion(0.04, 0.35, 0.38, 0.58);
+    if (detectYellowSprintDisk(img, roi)) return true;
+    var blRes = detectText(img, { region: roi, maxSideLen: 640, upscaleForLowRes: true });
+    return !!findMatch(blRes, '冲刺');
+}
+
+function unlockSprintJoystick(jc, pullRatio) {
     // 真机实测（#38）：单点左摇杆无法取消「冲刺中」锁定，需向下轻滑摇杆可靠解锁
-    var yEnd = Math.min(SCREEN.H - 16, jc.joyY + Math.round(SCREEN.H * 0.09));
-    gesture(180, [jc.joyX, jc.joyY], [jc.joyX, yEnd]);
-    sleep(200);
+    var ratio = pullRatio || 0.13;
+    var yEnd = Math.min(SCREEN.H - 16, jc.joyY + Math.round(SCREEN.H * ratio));
+    doGesture(220, [jc.joyX, jc.joyY], [jc.joyX, yEnd]);
+    sleep(260);
+}
+
+function unlockSprintAndVerify(jc, blRoi) {
+    stopSprintThread();
+    sleep(350);
+    for (var i = 0; i < 3; i++) {
+        unlockSprintJoystick(jc, i === 0 ? 0.13 : 0.16);
+        if (i > 0) {
+            doPress(jc.joyX, jc.joyY, 70);
+            sleep(180);
+        }
+        var uImg = safeCapture();
+        if (!uImg) continue;
+        try {
+            if (!isSprintLocked(uImg, blRoi)) {
+                log('[DIVE] sprint lock cleared (try=' + (i + 1) + ')');
+                return true;
+            }
+            log('[DIVE] sprint lock still active (try=' + (i + 1) + ')');
+        } finally {
+            safeRecycle(uImg);
+        }
+    }
+    return false;
+}
+
+function pressDiveTarget(diveHit, floatHit) {
+    if (diveHit && diveHit.bounds) {
+        clickMatch(diveHit, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
+        return 'ocr';
+    }
+    if (CALIB.diveBtn) {
+        clickNormalized(CALIB.diveBtn.nx, CALIB.diveBtn.ny, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
+        return 'calib';
+    }
+    if (floatHit && floatHit.bounds) {
+        var b = floatHit.bounds;
+        var fx = (b.left + b.right) * 0.5;
+        var fy = clamp((b.top + b.bottom) * 0.5 + SCREEN.H * 0.22, SCREEN.H * 0.60, SCREEN.H * 0.90);
+        clickPoint(fx, fy, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
+        return 'float_rel';
+    }
+    clickNormalized(0.835, 0.805, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
+    return 'default_norm';
 }
 
 function performSubmergeOnce() {
@@ -3745,51 +4354,32 @@ function performSubmergeOnce() {
     var botRoi = normRegion(0.35, 0.85, 0.65, 0.15);
     var blRoi = normRegion(0.04, 0.35, 0.38, 0.58);
 
-    for (var attempt = 0; attempt < 2; attempt++) {
-        // 1. 立即终止冲刺线程并等待手势释放，随后向下轻滑左摇杆解除 "冲刺中" 自动前游锁定
-        stopSprintThread();
-        sleep(250);
-        unlockSprintJoystick(jc);
+    for (var attempt = 0; attempt < 3; attempt++) {
+        // 1. 立即终止冲刺线程并多次复核解除「持续冲刺」自动前游锁定
+        unlockSprintAndVerify(jc, blRoi);
 
-        // 2. 定位「下潜」并核查左侧是否仍存在「冲刺中」（若仍在则补一次下滑动解锁）
-        var img = safeCapture();
+        // 2. 定位「下潜」与「上浮」（低分自动 2x 上采样）
         var diveHit = null;
-        var stillSprinting = false;
+        var floatHit = null;
+        var img = safeCapture();
         if (img) {
             try {
-                var blRes = detectText(img, { region: blRoi, tier: 'fast' });
-                stillSprinting = !!findMatch(blRes, '冲刺');
-                var actRes = detectText(img, { region: actRoi, tier: 'fast' });
-                diveHit = findMatch(actRes, '下潜');
-                if (diveHit && diveHit.bounds) {
-                    CALIB.diveBtn = {
-                        nx: ((diveHit.bounds.left + diveHit.bounds.right) * 0.5) / SCREEN.W,
-                        ny: ((diveHit.bounds.top + diveHit.bounds.bottom) * 0.5) / SCREEN.H
-                    };
-                    saveCalib();
-                }
+                var wRes = detectWaterButtons(img, actRoi);
+                diveHit = wRes.diveHit;
+                floatHit = wRes.floatHit;
             } finally {
                 safeRecycle(img);
             }
         }
 
-        if (stillSprinting) {
-            log('[DIVE] 冲刺中 still active, unlocking joystick again');
-            unlockSprintJoystick(jc);
-        }
+        // 3. 绝不静默早退：OCR -> 缓存 -> 上浮下方几何推导 -> 比例兜底
+        tip(attempt === 0 ? '下潜沉入水下' : ('补按下潜确认入水(' + (attempt + 1) + ')'));
+        var mode = pressDiveTarget(diveHit, floatHit);
+        log('[DIVE] hold dive via ' + mode + ' (attempt=' + (attempt + 1) +
+            ', dive=' + (!!diveHit) + ', float=' + (!!floatHit) + ')');
+        sleep(320);
 
-        if (diveHit && diveHit.bounds) {
-            tip(attempt === 0 ? '下潜沉入水下' : '补按下潜确认入水');
-            clickMatch(diveHit, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
-        } else if (CALIB.diveBtn) {
-            tip('按缓存位置下潜');
-            clickNormalized(CALIB.diveBtn.nx, CALIB.diveBtn.ny, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
-        } else {
-            return;
-        }
-        sleep(260);
-
-        // 3. 1 帧校验：单引擎 RapidOCR 精准核查冲刺已解除且沉入水下
+        // 4. 校验结算 / 冲刺解锁 / 下潜结果
         var vImg = safeCapture();
         if (!vImg) return;
         try {
@@ -3797,19 +4387,15 @@ function performSubmergeOnce() {
             if (findMatch(vBot, '继续|返回大厅|退出观战|确定')) {
                 return;
             }
-            var vBl = detectText(vImg, { region: blRoi, maxSideLen: 480 });
-            var sprintStillOn = !!findMatch(vBl, '冲刺');
-            if (sprintStillOn) {
-                log('[DIVE] 冲刺中 still active after dive, unlocking joystick');
-                unlockSprintJoystick(jc);
-            }
-            var vAct = detectText(vImg, { region: actRoi, maxSideLen: 480 });
-            var hasFloat = !!findMatch(vAct, '上浮');
-            if (!sprintStillOn && (hasFloat || !findMatch(vAct, '下潜') || attempt === 0)) {
-                log('[DIVE] submerge verified (attempt=' + (attempt + 1) + ', hasFloat=' + hasFloat + ', sprint=false) -> all touches stopped');
+            var sprintStillOn = isSprintLocked(vImg, blRoi);
+            var vWater = detectWaterButtons(vImg, actRoi);
+            var hasFloat = !!vWater.floatHit;
+            var hasDive = !!vWater.diveHit;
+            if (!sprintStillOn && (hasFloat || !hasDive)) {
+                log('[DIVE] submerge verified (attempt=' + (attempt + 1) + ', hasFloat=' + hasFloat + ', hasDive=' + hasDive + ', sprint=false)');
                 return;
             }
-            log('[DIVE] attempt ' + (attempt + 1) + ' verify incomplete (hasFloat=' + hasFloat + ', sprint=' + sprintStillOn + '), retrying once');
+            log('[DIVE] attempt ' + (attempt + 1) + ' incomplete (hasFloat=' + hasFloat + ', hasDive=' + hasDive + ', sprint=' + sprintStillOn + '), retrying');
         } finally {
             safeRecycle(vImg);
         }
@@ -3823,9 +4409,12 @@ function handleDiving() {
     // 核心潜水机制（#25/#26/#27）：确认下潜后彻底停止一切移动与点击，静待窒息成盒！
     tip('水下静止等待成盒');
     var diveStartAt = nowMs();
-    var recheckDone = false;
+    var recheckStage = 0;
+    var recheckTimes = [50000, 85000];
+    var jc = getJoystickCoords();
     var botRoi = normRegion(0.35, 0.85, 0.65, 0.15);
     var actRoi = normRegion(0.65, 0.50, 0.35, 0.45);
+    var blRoi = normRegion(0.04, 0.35, 0.38, 0.58);
 
     while (!RUNTIME.exiting) {
         var img = safeCapture();
@@ -3835,20 +4424,25 @@ function handleDiving() {
         }
 
         var nextState = null;
+        var needResubmerge = false;
+        var resubDiveHit = null;
+        var resubFloatHit = null;
         try {
             var botRes = detectText(img, { region: botRoi, tier: 'fast' });
             if (findMatch(botRes, '继续|分享名次|退出观战|返回大厅|确定')) {
                 log('[DIVE] box reached in ' + ((nowMs() - diveStartAt) / 1000.0).toFixed(1) + 's -> SETTLEMENT');
                 nextState = STATE.SETTLEMENT;
-            } else if (!recheckDone && (nowMs() - diveStartAt) > 55000) {
-                // 55s 防浮出兜底检查（正常满肺窒息约 45~52s，正常局不打扰；用精准引擎防暗水漏识「上浮」#57）
-                recheckDone = true;
-                var actRes = detectText(img, { region: actRoi, tier: 'accurate', maxSideLen: 480 });
-                var dHit = findMatch(actRes, '下潜');
-                var fHit = findMatch(actRes, '上浮');
-                if (dHit && !fHit) {
-                    log('[DIVE] surfaced unexpectedly at 55s, re-submerging once');
-                    clickMatch(dHit, { maxOffset: 6, clickTime: CONFIG.DIVE_HOLD_MS });
+            } else if (recheckStage < recheckTimes.length && (nowMs() - diveStartAt) > recheckTimes[recheckStage]) {
+                var elapsedS = Math.round(recheckTimes[recheckStage] / 1000);
+                recheckStage++;
+                var sLocked = isSprintLocked(img, blRoi);
+                var wRes = detectWaterButtons(img, actRoi);
+                if (sLocked || wRes.diveHit || wRes.floatHit) {
+                    log('[DIVE] recheck ' + elapsedS + 's triggered resubmerge (sprint=' + sLocked +
+                        ', dive=' + (!!wRes.diveHit) + ', float=' + (!!wRes.floatHit) + ')');
+                    needResubmerge = true;
+                    resubDiveHit = wRes.diveHit;
+                    resubFloatHit = wRes.floatHit;
                 }
             }
         } finally {
@@ -3856,6 +4450,11 @@ function handleDiving() {
         }
 
         if (nextState) return nextState;
+        if (needResubmerge) {
+            unlockSprintAndVerify(jc, blRoi);
+            var rm = pressDiveTarget(resubDiveHit, resubFloatHit);
+            log('[DIVE] resubmerge hold via ' + rm);
+        }
 
         if (nowMs() - diveStartAt > 110000) {
             log('[WARN] diving timeout 110s -> DETECT');
@@ -3992,6 +4591,7 @@ function stopOtherInstances() {
 
 function main() {
     stopOtherInstances();
+    initVdBridge();
     initOpenCvAndCapture();
     initOcrEngines();
     initScreenProfile();

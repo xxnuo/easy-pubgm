@@ -185,35 +185,39 @@ class DaemonClient(
 
     fun grabFullFrame(): RawFrame? {
         synchronized(frameLock) {
-            var conn = frameConn
-            try {
-                if (conn == null || conn.socket.isClosed) {
-                    conn = openConn(8000)
-                    frameConn = conn
+            var lastErr: Throwable? = null
+            for (attempt in 0..1) {
+                var conn = frameConn
+                try {
+                    if (conn == null || conn.socket.isClosed) {
+                        conn = openConn(8000)
+                        frameConn = conn
+                    }
+                    writeCmd(conn.dos, "FRAME")
+                    val status = conn.dis.readInt()
+                    val bodyLen = conn.dis.readInt()
+                    if (status != STATUS_OK) {
+                        readBytes(conn.dis, bodyLen)
+                        return null
+                    }
+                    val w = conn.dis.readInt()
+                    val h = conn.dis.readInt()
+                    val pixelLen = conn.dis.readInt()
+                    if (w <= 0 || h <= 0 || pixelLen != w * h * 4 || bodyLen != 12 + pixelLen) {
+                        throw IOException("Malformed FRAME header w=$w h=$h pixelLen=$pixelLen bodyLen=$bodyLen")
+                    }
+                    if (frameBuf.size != pixelLen) {
+                        frameBuf = ByteArray(pixelLen)
+                    }
+                    conn.dis.readFully(frameBuf, 0, pixelLen)
+                    return RawFrame(w, h, frameBuf)
+                } catch (e: Throwable) {
+                    lastErr = e
+                    conn?.closeQuietly()
+                    frameConn = null
                 }
-                writeCmd(conn.dos, "FRAME")
-                val status = conn.dis.readInt()
-                val bodyLen = conn.dis.readInt()
-                if (status != STATUS_OK) {
-                    readBytes(conn.dis, bodyLen)
-                    return null
-                }
-                val w = conn.dis.readInt()
-                val h = conn.dis.readInt()
-                val pixelLen = conn.dis.readInt()
-                if (w <= 0 || h <= 0 || pixelLen != w * h * 4 || bodyLen != 12 + pixelLen) {
-                    throw IOException("Malformed FRAME header w=$w h=$h pixelLen=$pixelLen bodyLen=$bodyLen")
-                }
-                if (frameBuf.size != pixelLen) {
-                    frameBuf = ByteArray(pixelLen)
-                }
-                conn.dis.readFully(frameBuf, 0, pixelLen)
-                return RawFrame(w, h, frameBuf)
-            } catch (e: Throwable) {
-                conn?.closeQuietly()
-                frameConn = null
-                throw e
             }
+            throw IOException("grabFullFrame failed: ${lastErr?.message}", lastErr)
         }
     }
 

@@ -120,7 +120,6 @@ class AppConfig(context: Context) {
         const val AUTOJS_PKG = "org.autojs.autojs6"
         const val RAPIDOCR_PKG = "io.github.supermonster003.autojs6.plugin.rapidocr.ppocrv6"
         const val DEFAULT_SCRIPT_PATH = "/storage/emulated/0/Documents/脚本/easypubgmv2.js"
-        const val RUNNER_SCRIPT_NAME = "easypubgmv2_vd_runner.js"
         const val BRIDGE_PORT = 28765
     }
 }

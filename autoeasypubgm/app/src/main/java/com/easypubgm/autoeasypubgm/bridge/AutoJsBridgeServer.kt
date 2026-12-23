@@ -56,7 +56,7 @@ class AutoJsBridgeServer(
                         break
                     }
                     cli.tcpNoDelay = true
-                    cli.soTimeout = 30_000
+                    cli.soTimeout = 0
                     Thread({ serveClient(cli) }, "ae-bridge-cli").apply {
                         isDaemon = true
                         start()
@@ -160,7 +160,7 @@ class AutoJsBridgeServer(
                             writeText(dos, STATUS_STOP, "NO_DAEMON")
                             continue
                         }
-                        val frame = client.grabFullFrame()
+                        val frame = runCatching { client.grabFullFrame() }.getOrNull()
                         if (frame == null) {
                             writeText(dos, STATUS_ERR, "NO_FRAME")
                             continue
