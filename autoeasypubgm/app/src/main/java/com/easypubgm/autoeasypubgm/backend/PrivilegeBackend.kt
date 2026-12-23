@@ -371,7 +371,7 @@ object PrivilegeHelper {
             port = port,
             width = json.optInt("width", 1920),
             height = json.optInt("height", 864),
-            dpi = json.optInt("dpi", 360),
+            dpi = json.optInt("dpi", 336),
             tier = json.optString("tier", ""),
             actualFlagsHex = json.optString("actualFlagsHex", ""),
             tierError = json.optString("tierError", ""),

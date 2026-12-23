@@ -120,21 +120,21 @@
                 android:id="@+id/rbRes1920"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="自动省电（1920×864 @ 360dpi / 20fps，推荐）"
+                android:text="自动省电（1920×864 @ 336dpi / 20fps，推荐）"
                 android:textSize="13sp" />
 
             <RadioButton
                 android:id="@+id/rbRes1600"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="1600×720 @ 320dpi / 20fps（极限省电）"
+                android:text="1600×720 @ 280dpi / 20fps（极限省电）"
                 android:textSize="13sp" />
 
             <RadioButton
                 android:id="@+id/rbRes2400"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="2400×1080 @ 440dpi / 30fps（高清）"
+                android:text="2400×1080 @ 420dpi / 30fps（高清）"
                 android:textSize="13sp" />
 
             <RadioButton

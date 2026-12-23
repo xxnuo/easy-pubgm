@@ -11,7 +11,9 @@
     var origAuto = auto;
     var origFloaty = floaty;
     var origUi = ui;
+    var origStorages = storages;
     var origCurrentPackage = currentPackage;
+    var CALIB_STORE_NAME = 'easy_pubgm_v2_calib';
 
     var socket = null;
     var dis = null;
@@ -284,6 +286,12 @@
         }
         if (pts.length < 2) return false;
         var d = clamp(Math.round(durMs || 300), 15, 30000);
+        if (vdW < 3000 && pts.length === 2 &&
+            Math.abs(pts[1][1] - pts[0][1]) <= 2 &&
+            Math.abs(pts[1][0] - pts[0][0]) >= 10) {
+            var scaledSpeed = Math.max(0.3, vdW * 0.000375);
+            d = clamp(Math.round(Math.abs(pts[1][0] - pts[0][0]) / scaledSpeed), 180, 520);
+        }
         if (touchBackend === 'a11y') {
             return a11yDispatchPoints(pts, d);
         }
@@ -412,6 +420,80 @@
             service: null
         };
 
+    function healCalibrationProfile() {
+        try {
+            if (!origStorages || typeof origStorages.create !== 'function') return;
+            var store = origStorages.create(CALIB_STORE_NAME);
+            var key = 'profile_' + vdW + 'x' + vdH;
+            var cur = store.get(key, null);
+            if (!cur || !cur.camera || !(cur.camera.turnSign < 0)) return;
+
+            var refCandidates = [
+                { key: 'profile_3200x1440', w: 3200 },
+                { key: 'profile_2400x1080', w: 2400 },
+                { key: 'profile_1920x864', w: 1920 }
+            ];
+            var ref = null;
+            for (var i = 0; i < refCandidates.length; i++) {
+                var c = refCandidates[i];
+                if (c.w <= vdW) continue;
+                var rawRef = store.get(c.key, null);
+                if (rawRef && rawRef.camera && rawRef.camera.samples >= 10 &&
+                    rawRef.camera.turnSign === 1 && rawRef.camera.pxPerDeg > 0) {
+                    ref = { w: c.w, camera: rawRef.camera };
+                    break;
+                }
+            }
+            var oldTurnSign = cur.camera.turnSign;
+            var oldPxPerDeg = cur.camera.pxPerDeg;
+            var newPxPerDeg = ref
+                ? ref.camera.pxPerDeg * (vdW / ref.w)
+                : vdW * 0.00144;
+            cur.camera.turnSign = 1;
+            cur.camera.samples = 0;
+            cur.camera.pxPerDeg = newPxPerDeg;
+            store.put(key, cur);
+            sendLog('healed poisoned ' + key + ' turnSign=' + oldTurnSign + ' -> +1, pxPerDeg=' +
+                oldPxPerDeg + ' -> ' + newPxPerDeg.toFixed(4) +
+                (ref ? (' (ref ' + ref.w + 'w)') : ' (default ratio)'));
+        } catch (e) {
+            sendLog('healCalibrationProfile error: ' + e);
+        }
+    }
+
+    var patchedStorages = {
+        create: function (name) {
+            var rawStore = origStorages.create(name);
+            if (name !== CALIB_STORE_NAME) return rawStore;
+            return {
+                get: function (k, defVal) {
+                    return arguments.length >= 2 ? rawStore.get(k, defVal) : rawStore.get(k);
+                },
+                put: function (k, v) {
+                    if (v && v.camera && v.camera.turnSign < 0) {
+                        sendLog('blocked poisoned turnSign=' + v.camera.turnSign + ' on ' + k + ', clamping to +1');
+                        v.camera.turnSign = 1;
+                    }
+                    return rawStore.put(k, v);
+                },
+                remove: function (k) {
+                    return rawStore.remove(k);
+                },
+                contains: function (k) {
+                    return rawStore.contains(k);
+                },
+                clear: function () {
+                    return rawStore.clear();
+                }
+            };
+        },
+        remove: function (name) {
+            return origStorages.remove(name);
+        }
+    };
+
+    healCalibrationProfile();
+
     // 3. Load and execute unmodified easypubgmv2.js inside sandboxed parameter scope
     if (!files.exists(TARGET_SCRIPT_PATH)) {
         sendLog('ERROR: target script missing: ' + TARGET_SCRIPT_PATH);
@@ -424,7 +506,7 @@
     sendStatus('[0][-] 运行壳已连接，正在初始化...');
 
     var runnerFn = new Function(
-        'images', 'press', 'gesture', 'app', 'currentPackage', 'floaty', 'ui', 'auto',
+        'images', 'press', 'gesture', 'app', 'currentPackage', 'floaty', 'ui', 'auto', 'storages',
         src
     );
     runnerFn(
@@ -435,6 +517,7 @@
         patchedCurrentPackage,
         patchedFloaty,
         patchedUi,
-        patchedAuto
+        patchedAuto,
+        patchedStorages
     );
 })();

@@ -101,7 +101,7 @@ data class SessionUiState(
     val displayId: Int = -1,
     val width: Int = 1920,
     val height: Int = 864,
-    val dpi: Int = 360,
+    val dpi: Int = 336,
     val tier: String = "",
     val actualFlagsHex: String = "",
     val gameMuted: Boolean = false,

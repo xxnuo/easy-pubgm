@@ -37,11 +37,11 @@ data class ResolutionPreset(
         val ALL = listOf(
             ResolutionPreset(
                 ID_AUTO_POWER_SAVE,
-                "自动省电（1920×864 @ 360dpi / 20fps，推荐）",
-                1920, 864, 360, 20f
+                "自动省电（1920×864 @ 336dpi / 20fps，推荐）",
+                1920, 864, 336, 20f
             ),
-            ResolutionPreset("1600x720", "1600×720 @ 320dpi / 20fps（极限省电）", 1600, 720, 320, 20f),
-            ResolutionPreset("2400x1080", "2400×1080 @ 440dpi / 30fps（高清）", 2400, 1080, 440, 30f),
+            ResolutionPreset("1600x720", "1600×720 @ 280dpi / 20fps（极限省电）", 1600, 720, 280, 20f),
+            ResolutionPreset("2400x1080", "2400×1080 @ 420dpi / 30fps（高清）", 2400, 1080, 420, 30f),
             ResolutionPreset("3200x1440", "3200×1440 @ 560dpi / 30fps（原屏高分）", 3200, 1440, 560, 30f)
         )
 
