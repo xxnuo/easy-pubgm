@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:paddingHorizontal="20dp"
+    android:paddingVertical="12dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="特权后端"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgPrivilege"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp">
+
+            <RadioButton
+                android:id="@+id/rbPrivAuto"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="自动（优先 Shizuku，回退 Root）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbPrivShizuku"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="仅 Shizuku（免 Root）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbPrivRoot"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="仅 Root (UID 0)"
+                android:textSize="13sp" />
+        </RadioGroup>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="4dp">
+
+            <TextView
+                android:id="@+id/tvShizukuState"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Shizuku 状态检测中"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnRequestShizuku"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:text="授权 Shizuku"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="脚本触控后端"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgTouch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp">
+
+            <RadioButton
+                android:id="@+id/rbTouchA11y"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="无障碍跨屏手势（推荐，与原 V2 一致）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbTouchInject"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="系统注入（免开启 AutoJS6 无障碍）"
+                android:textSize="13sp" />
+        </RadioGroup>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="虚拟副屏分辨率（20:9）"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/rgResolution"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp">
+
+            <RadioButton
+                android:id="@+id/rbRes1920"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="自动省电（1920×864 @ 360dpi / 20fps，推荐）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbRes1600"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="1600×720 @ 320dpi / 20fps（极限省电）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbRes2400"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="2400×1080 @ 440dpi / 30fps（高清）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbRes3200"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="3200×1440 @ 560dpi / 30fps（原屏高分）"
+                android:textSize="13sp" />
+        </RadioGroup>
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swMuteAudio"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="自动静音隔离游戏声音（退出/崩溃自动恢复）"
+            android:textSize="13sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnRestoreAudio"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:layout_marginBottom="6dp"
+            android:text="一键恢复游戏声音（复位 PLAY_AUDIO）"
+            android:textSize="12sp" />
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swAutoStartScript"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="开屏启动游戏后自动拉起脚本"
+            android:textSize="13sp" />
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swAutoPauseTouch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="预览手操时自动暂停脚本（防抢触控）"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="原版脚本路径（保持不修改）"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <EditText
+            android:id="@+id/etScriptPath"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:inputType="textNoSuggestions"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
+
+    </LinearLayout>
+</ScrollView>

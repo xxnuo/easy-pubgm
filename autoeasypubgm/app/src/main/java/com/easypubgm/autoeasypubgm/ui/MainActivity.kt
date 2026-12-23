@@ -1,0 +1,374 @@
+package com.easypubgm.autoeasypubgm.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.os.Build
+import android.os.Bundle
+import android.view.LayoutInflater
+import android.view.View
+import android.widget.EditText
+import android.widget.RadioGroup
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import com.easypubgm.autoeasypubgm.AppConfig
+import com.easypubgm.autoeasypubgm.PrivilegeMode
+import com.easypubgm.autoeasypubgm.R
+import com.easypubgm.autoeasypubgm.ResolutionPreset
+import com.easypubgm.autoeasypubgm.TouchBackend
+import com.easypubgm.autoeasypubgm.backend.PrivilegeHelper
+import com.easypubgm.autoeasypubgm.databinding.ActivityMainBinding
+import com.easypubgm.autoeasypubgm.service.SessionUiState
+import com.easypubgm.autoeasypubgm.service.VirtualDisplayService
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.switchmaterial.SwitchMaterial
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var config: AppConfig
+    private var logsExpanded = false
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {}
+
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        val ok = grantResult == PackageManager.PERMISSION_GRANTED
+        Toast.makeText(this, if (ok) "Shizuku 已授权" else "Shizuku 授权被拒绝", Toast.LENGTH_SHORT).show()
+        refreshPrivilegeBadge()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom)
+            insets
+        }
+        config = AppConfig(this)
+
+        runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
+        requestNotificationPermissionIfNeeded()
+        setupListeners()
+        observeState()
+        refreshPrivilegeBadge()
+        autoRestoreDirtyAudioIfNeeded()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        VirtualDisplayService.registerPreviewConsumer("main", 800)
+    }
+
+    override fun onStop() {
+        VirtualDisplayService.unregisterPreviewConsumer("main")
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
+        super.onDestroy()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun setupListeners() {
+        binding.btnSettings.setOnClickListener { showSettingsDialog() }
+
+        binding.previewView.onTouchMapped = { action, index, ids, xs, ys ->
+            VirtualDisplayService.instance?.sendTouch(action, index, ids, xs, ys)
+        }
+
+        binding.btnFullscreen.setOnClickListener {
+            if (!VirtualDisplayService.state.value.vdRunning) {
+                Toast.makeText(this, "请先启动虚拟副屏", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            startActivity(Intent(this, FullscreenViewerActivity::class.java))
+        }
+
+        binding.btnPrimaryToggle.setOnClickListener {
+            val s = VirtualDisplayService.state.value
+            if (s.vdRunning) {
+                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_ALL)
+            } else {
+                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_ALL)
+            }
+        }
+
+        binding.btnScriptToggle.setOnClickListener {
+            val s = VirtualDisplayService.state.value
+            if (!s.vdRunning) {
+                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_ALL)
+            } else if (s.scriptConnected) {
+                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_SCRIPT)
+            } else {
+                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_SCRIPT)
+            }
+        }
+
+        binding.btnPauseToggle.setOnClickListener {
+            VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_TOGGLE_PAUSE)
+        }
+
+        binding.btnRelaunchGame.setOnClickListener {
+            VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_RELAUNCH_GAME)
+        }
+
+        binding.btnMuteToggle.setOnClickListener {
+            VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_TOGGLE_MUTE)
+        }
+
+        binding.btnSendBack.setOnClickListener {
+            VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_SEND_BACK)
+        }
+
+        binding.btnToggleLogs.setOnClickListener {
+            logsExpanded = !logsExpanded
+            binding.scrollLogs.visibility = if (logsExpanded) View.VISIBLE else View.GONE
+            binding.tvLogToggleHint.text = if (logsExpanded) "收起" else "展开"
+        }
+    }
+
+    private fun observeState() {
+        lifecycleScope.launch {
+            VirtualDisplayService.state.collect { renderState(it) }
+        }
+    }
+
+    private fun renderState(s: SessionUiState) {
+        binding.previewView.virtualWidth = s.width
+        binding.previewView.virtualHeight = s.height
+        binding.previewView.touchEnabled = s.vdRunning
+
+        binding.tvPreviewPlaceholder.visibility = if (s.vdRunning) View.GONE else View.VISIBLE
+        binding.tvMetaInfo.text = if (s.vdRunning) {
+            "Display #${s.displayId} · ${s.width}×${s.height} · ${s.backendKind}(uid=${s.backendUid}) · ${s.tier}"
+        } else {
+            "待机"
+        }
+
+        binding.btnPrimaryToggle.isEnabled = !s.busy
+        if (s.vdRunning) {
+            binding.btnPrimaryToggle.text = if (s.busy) "正在停止..." else "停止全部并销毁虚拟屏"
+            binding.btnPrimaryToggle.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_red))
+            binding.btnPrimaryToggle.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        } else {
+            binding.btnPrimaryToggle.text = if (s.busy) "正在启动..." else "一键启动挂机（虚拟屏 + 游戏 + 脚本）"
+            binding.btnPrimaryToggle.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_green))
+            binding.btnPrimaryToggle.setTextColor(ContextCompat.getColor(this, R.color.bg_root))
+        }
+
+        val controlsEnabled = s.vdRunning && !s.busy
+        binding.btnScriptToggle.isEnabled = controlsEnabled
+        binding.btnPauseToggle.isEnabled = controlsEnabled
+        binding.btnRelaunchGame.isEnabled = controlsEnabled
+        binding.btnMuteToggle.isEnabled = controlsEnabled
+        binding.btnSendBack.isEnabled = controlsEnabled
+
+        binding.btnScriptToggle.text = if (s.scriptConnected) "停止脚本" else "启动脚本"
+        binding.btnPauseToggle.text = if (s.scriptPaused) "恢复脚本" else "暂停脚本"
+        binding.btnMuteToggle.text = if (s.gameMuted) "取消静音" else "静音游戏"
+
+        when {
+            !s.vdRunning && s.errorText.isNotBlank() -> {
+                binding.tvScriptBadge.text = "异常"
+                binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_red))
+                binding.tvScriptStatus.text = s.errorText
+            }
+            s.scriptPaused -> {
+                binding.tvScriptBadge.text = "已暂停"
+                binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_amber))
+            }
+            s.scriptConnected -> {
+                binding.tvScriptBadge.text = "运行中"
+                binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
+            }
+            else -> {
+                binding.tvScriptBadge.text = "脚本未运行"
+                binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            }
+        }
+
+        binding.tvScoreSummary.text = if (s.lostScore.isNotBlank()) {
+            "${s.lostScore} · ${s.currentLevel}"
+        } else {
+            ""
+        }
+        if (s.scriptStatusText.isNotBlank()) {
+            binding.tvScriptStatus.text = s.scriptStatusText
+        } else if (s.vdRunning) {
+            binding.tvScriptStatus.text = "可直接点击画面操作"
+        }
+
+        binding.tvLogs.text = s.logs.joinToString("\n")
+        if (logsExpanded) {
+            binding.scrollLogs.post { binding.scrollLogs.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun autoRestoreDirtyAudioIfNeeded() {
+        if (VirtualDisplayService.state.value.vdRunning || !config.isAudioMutedDirty()) return
+        lifecycleScope.launch {
+            val res = PrivilegeHelper.restoreGameAudioDirect(
+                this@MainActivity,
+                AppConfig.PUBGM_PKG,
+                config.load().privilegeMode
+            )
+            if (res.isSuccess) {
+                config.setAudioMutedDirty(false)
+                Toast.makeText(
+                    this@MainActivity,
+                    "已自动恢复上次异常退出遗留的游戏声音",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun refreshPrivilegeBadge() {
+        lifecycleScope.launch {
+            val avail = withContext(Dispatchers.IO) { PrivilegeHelper.checkAvailability() }
+            val parts = mutableListOf<String>()
+            if (avail.shizukuRunning) {
+                parts.add(
+                    if (avail.shizukuGranted) "Shizuku 已授权(uid=${avail.shizukuUid})"
+                    else "Shizuku 未授权"
+                )
+            } else {
+                parts.add("Shizuku 未运行")
+            }
+            parts.add(if (avail.rootAvailable) "Root 可用" else "无 Root")
+            binding.tvPrivilegeBadge.text = parts.joinToString(" · ")
+        }
+    }
+
+    private fun showSettingsDialog() {
+        val current = config.load()
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null)
+
+        val rgPriv = view.findViewById<RadioGroup>(R.id.rgPrivilege)
+        when (current.privilegeMode) {
+            PrivilegeMode.AUTO -> rgPriv.check(R.id.rbPrivAuto)
+            PrivilegeMode.SHIZUKU -> rgPriv.check(R.id.rbPrivShizuku)
+            PrivilegeMode.ROOT -> rgPriv.check(R.id.rbPrivRoot)
+        }
+
+        val tvShizuku = view.findViewById<TextView>(R.id.tvShizukuState)
+        val btnShizuku = view.findViewById<View>(R.id.btnRequestShizuku)
+        lifecycleScope.launch {
+            val avail = withContext(Dispatchers.IO) { PrivilegeHelper.checkAvailability() }
+            tvShizuku.text = when {
+                !avail.shizukuRunning -> "Shizuku 未运行（免 Root 需启动）"
+                avail.shizukuGranted -> "Shizuku 已授权 (UID ${avail.shizukuUid})"
+                else -> "Shizuku 运行中，点击右侧授权"
+            }
+            btnShizuku.isEnabled = avail.shizukuRunning && !avail.shizukuGranted
+        }
+        btnShizuku.setOnClickListener {
+            val req = PrivilegeHelper.requestShizukuPermission()
+            if (!req) Toast.makeText(this, "Shizuku 服务未运行", Toast.LENGTH_SHORT).show()
+        }
+
+        val rgTouch = view.findViewById<RadioGroup>(R.id.rgTouch)
+        rgTouch.check(if (current.touchBackend == TouchBackend.A11Y) R.id.rbTouchA11y else R.id.rbTouchInject)
+
+        val rgRes = view.findViewById<RadioGroup>(R.id.rgResolution)
+        when (current.resolution.id) {
+            ResolutionPreset.ID_AUTO_POWER_SAVE, "1920x864" -> rgRes.check(R.id.rbRes1920)
+            "1600x720" -> rgRes.check(R.id.rbRes1600)
+            "2400x1080" -> rgRes.check(R.id.rbRes2400)
+            "3200x1440" -> rgRes.check(R.id.rbRes3200)
+            else -> rgRes.check(R.id.rbRes1920)
+        }
+
+        val btnRestoreAudio = view.findViewById<View>(R.id.btnRestoreAudio)
+        btnRestoreAudio.setOnClickListener {
+            btnRestoreAudio.isEnabled = false
+            lifecycleScope.launch {
+                val res = PrivilegeHelper.restoreGameAudioDirect(
+                    this@MainActivity,
+                    AppConfig.PUBGM_PKG,
+                    config.load().privilegeMode
+                )
+                btnRestoreAudio.isEnabled = true
+                if (res.isSuccess) {
+                    config.setAudioMutedDirty(false)
+                    Toast.makeText(this@MainActivity, "游戏声音已恢复 (${res.getOrNull()})", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "恢复失败: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        val swMute = view.findViewById<SwitchMaterial>(R.id.swMuteAudio).apply { isChecked = current.muteGameAudio }
+        val swAutoScript = view.findViewById<SwitchMaterial>(R.id.swAutoStartScript).apply { isChecked = current.autoStartScript }
+        val swAutoPause = view.findViewById<SwitchMaterial>(R.id.swAutoPauseTouch).apply { isChecked = current.autoPauseOnManualTouch }
+        val etPath = view.findViewById<EditText>(R.id.etScriptPath).apply { setText(current.targetScriptPath) }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("设置")
+            .setView(view)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val privMode = when (rgPriv.checkedRadioButtonId) {
+                    R.id.rbPrivShizuku -> PrivilegeMode.SHIZUKU
+                    R.id.rbPrivRoot -> PrivilegeMode.ROOT
+                    else -> PrivilegeMode.AUTO
+                }
+                val touchMode = if (rgTouch.checkedRadioButtonId == R.id.rbTouchInject) {
+                    TouchBackend.INJECT
+                } else {
+                    TouchBackend.A11Y
+                }
+                val resId = when (rgRes.checkedRadioButtonId) {
+                    R.id.rbRes1600 -> "1600x720"
+                    R.id.rbRes2400 -> "2400x1080"
+                    R.id.rbRes3200 -> "3200x1440"
+                    else -> ResolutionPreset.ID_AUTO_POWER_SAVE
+                }
+                val chosenRes = ResolutionPreset.fromId(resId)
+                config.save(
+                    current.copy(
+                        privilegeMode = privMode,
+                        touchBackend = touchMode,
+                        resolution = chosenRes,
+                        fps = chosenRes.defaultFps,
+                        muteGameAudio = swMute.isChecked,
+                        autoStartScript = swAutoScript.isChecked,
+                        autoPauseOnManualTouch = swAutoPause.isChecked,
+                        targetScriptPath = etPath.text.toString().ifBlank { AppConfig.DEFAULT_SCRIPT_PATH }
+                    )
+                )
+                refreshPrivilegeBadge()
+                Toast.makeText(this, "设置已保存（分辨率/后端重启副屏生效）", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+}

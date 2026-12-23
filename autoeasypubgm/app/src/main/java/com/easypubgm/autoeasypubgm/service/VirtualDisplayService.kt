@@ -1,0 +1,639 @@
+package com.easypubgm.autoeasypubgm.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import com.easypubgm.autoeasypubgm.AppConfig
+import com.easypubgm.autoeasypubgm.R
+import com.easypubgm.autoeasypubgm.TouchBackend
+import com.easypubgm.autoeasypubgm.backend.ActiveBackend
+import com.easypubgm.autoeasypubgm.backend.AutoJsLauncher
+import com.easypubgm.autoeasypubgm.backend.DaemonClient
+import com.easypubgm.autoeasypubgm.backend.PreviewFrame
+import com.easypubgm.autoeasypubgm.backend.PrivilegeHelper
+import com.easypubgm.autoeasypubgm.bridge.AutoJsBridgeServer
+import com.easypubgm.autoeasypubgm.bridge.BridgeCallbacks
+import com.easypubgm.autoeasypubgm.ui.FullscreenViewerActivity
+import com.easypubgm.autoeasypubgm.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+
+object PreviewHub {
+    val drawLock = Any()
+    @Volatile
+    var activeBitmap: Bitmap? = null
+    private var backBitmap: Bitmap? = null
+    @Volatile
+    var lastSeq: Long = -1L
+
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    fun addListener(l: () -> Unit) {
+        listeners.add(l)
+    }
+
+    fun removeListener(l: () -> Unit) {
+        listeners.remove(l)
+    }
+
+    fun publish(frame: PreviewFrame) {
+        synchronized(drawLock) {
+            var target = backBitmap
+            if (target == null || target.width != frame.width || target.height != frame.height || target.isRecycled) {
+                target = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.RGB_565)
+            }
+            target.copyPixelsFromBuffer(ByteBuffer.wrap(frame.data, 0, frame.width * frame.height * 2))
+            val prevActive = activeBitmap
+            activeBitmap = target
+            backBitmap = prevActive
+            lastSeq = frame.seq
+        }
+        for (l in listeners) {
+            runCatching { l() }
+        }
+    }
+
+    fun clear() {
+        synchronized(drawLock) {
+            activeBitmap?.recycle()
+            backBitmap?.recycle()
+            activeBitmap = null
+            backBitmap = null
+            lastSeq = -1L
+        }
+        for (l in listeners) {
+            runCatching { l() }
+        }
+    }
+}
+
+data class SessionUiState(
+    val busy: Boolean = false,
+    val vdRunning: Boolean = false,
+    val backendKind: String = "",
+    val backendUid: Int = -1,
+    val displayId: Int = -1,
+    val width: Int = 1920,
+    val height: Int = 864,
+    val dpi: Int = 360,
+    val tier: String = "",
+    val actualFlagsHex: String = "",
+    val gameMuted: Boolean = false,
+    val scriptConnected: Boolean = false,
+    val scriptPaused: Boolean = false,
+    val scriptStatusText: String = "",
+    val lostScore: String = "",
+    val currentLevel: String = "",
+    val errorText: String = "",
+    val logs: List<String> = emptyList()
+)
+
+class VirtualDisplayService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var config: AppConfig
+    private var activeBackend: ActiveBackend? = null
+    private var bridgeServer: AutoJsBridgeServer? = null
+    private var previewJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val stopRequested = AtomicBoolean(false)
+    private val logBuffer = ArrayDeque<String>(80)
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        config = AppConfig(this)
+        ensureChannel()
+
+        bridgeServer = AutoJsBridgeServer(object : BridgeCallbacks {
+            override fun getDaemonClient(): DaemonClient? = activeBackend?.result?.client
+
+            override fun getDisplayInfo(): Triple<Int, Int, Int>? {
+                val r = activeBackend?.result ?: return null
+                return Triple(r.displayId, r.width, r.height)
+            }
+
+            override fun getTouchBackend(): TouchBackend = config.load().touchBackend
+
+            override fun isPaused(): Boolean = _state.value.scriptPaused
+
+            override fun isStopRequested(): Boolean = stopRequested.get()
+
+            override fun onScriptConnected(scriptPath: String) {
+                stopRequested.set(false)
+                appendLog("脚本已连接桥接: $scriptPath")
+                _state.update {
+                    it.copy(
+                        scriptConnected = true,
+                        scriptPaused = false,
+                        scriptStatusText = "初始化中..."
+                    )
+                }
+                updateNotification()
+            }
+
+            override fun onScriptStatus(text: String) {
+                val trimmed = text.trim()
+                val m = STATUS_REGEX.find(trimmed)
+                _state.update { prev ->
+                    if (m != null) {
+                        prev.copy(
+                            scriptConnected = true,
+                            lostScore = m.groupValues[1],
+                            currentLevel = m.groupValues[2],
+                            scriptStatusText = m.groupValues[3]
+                        )
+                    } else {
+                        prev.copy(
+                            scriptConnected = true,
+                            scriptStatusText = trimmed
+                        )
+                    }
+                }
+                updateNotification()
+            }
+
+            override fun onScriptDisconnected() {
+                appendLog("脚本已断开桥接")
+                _state.update {
+                    it.copy(
+                        scriptConnected = false,
+                        scriptPaused = false
+                    )
+                }
+                updateNotification()
+            }
+
+            override fun onBridgeLog(msg: String) {
+                appendLog(msg)
+            }
+        }).also {
+            runCatching { it.start() }.onFailure { e -> appendLog("桥接启动失败: ${e.message}") }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(NOTIF_ID, buildNotification())
+        when (intent?.action) {
+            ACTION_START_ALL -> startSession(autoLaunchScript = true)
+            ACTION_START_VD_ONLY -> startSession(autoLaunchScript = false)
+            ACTION_START_SCRIPT -> launchScriptOnly()
+            ACTION_STOP_SCRIPT -> stopScriptOnly()
+            ACTION_TOGGLE_PAUSE -> togglePause()
+            ACTION_TOGGLE_MUTE -> toggleMute()
+            ACTION_RELAUNCH_GAME -> relaunchGame()
+            ACTION_SEND_BACK -> sendKey(4)
+            ACTION_STOP_ALL -> stopAllAndSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        instance = null
+        previewJob?.cancel()
+        releaseWakeLock()
+        bridgeServer?.stop()
+        val backend = activeBackend
+        activeBackend = null
+        if (backend != null) {
+            val dirty = config.isAudioMutedDirty()
+            val mode = config.load().privilegeMode
+            Thread({
+                runCatching { backend.stop() }
+                if (dirty) {
+                    if (PrivilegeHelper.restoreGameAudioRootBlocking(AppConfig.PUBGM_PKG)) {
+                        config.setAudioMutedDirty(false)
+                    } else if (mode != com.easypubgm.autoeasypubgm.PrivilegeMode.ROOT) {
+                        // Shizuku linkToDeath / stopAndDestroy already handles cleanup
+                        config.setAudioMutedDirty(false)
+                    }
+                }
+            }, "ae-cleanup").start()
+        }
+        PreviewHub.clear()
+        _state.value = SessionUiState(logs = logBuffer.toList())
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startSession(autoLaunchScript: Boolean) {
+        if (_state.value.busy) return
+        if (_state.value.vdRunning) {
+            if (autoLaunchScript && !_state.value.scriptConnected) {
+                launchScriptOnly()
+            }
+            return
+        }
+        val settings = config.load()
+        _state.update { it.copy(busy = true, errorText = "") }
+        stopRequested.set(false)
+
+        serviceScope.launch {
+            try {
+                val backend = PrivilegeHelper.start(
+                    context = this@VirtualDisplayService,
+                    mode = settings.privilegeMode,
+                    preset = settings.resolution,
+                    fps = settings.fps,
+                    onLog = { appendLog(it) }
+                )
+                activeBackend = backend
+                val r = backend.result
+                appendLog(
+                    "虚拟屏就绪 id=${r.displayId} ${r.width}x${r.height}@${r.dpi}dpi " +
+                        "backend=${r.backendKind} uid=${r.uid} tier=${r.tier} flags=${r.actualFlagsHex}"
+                )
+                if (r.tierError.isNotBlank()) {
+                    appendLog("降级记录: ${r.tierError}")
+                }
+
+                // Exempt self, AutoJS6, and RapidOCR from HyperOS SmartPower / freezer
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        r.client.whitelistPackages(
+                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG)
+                        )
+                    }
+                }
+                appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR)")
+                acquireWakeLock()
+
+                val muted = if (settings.muteGameAudio) {
+                    config.setAudioMutedDirty(true)
+                    val mr = withContext(Dispatchers.IO) {
+                        r.client.setMuted(AppConfig.PUBGM_PKG, true)
+                    }
+                    appendLog("游戏音频隔离 -> ${mr.body}")
+                    val ok = mr.status == DaemonClient.STATUS_OK
+                    if (!ok) config.setAudioMutedDirty(false)
+                    ok
+                } else {
+                    false
+                }
+
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        vdRunning = true,
+                        backendKind = r.backendKind,
+                        backendUid = r.uid,
+                        displayId = r.displayId,
+                        width = r.width,
+                        height = r.height,
+                        dpi = r.dpi,
+                        tier = r.tier,
+                        actualFlagsHex = r.actualFlagsHex,
+                        gameMuted = muted,
+                        scriptPaused = false
+                    )
+                }
+                updateNotification()
+                ensurePreviewLoop()
+
+                val launchRes = withContext(Dispatchers.IO) {
+                    r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
+                }
+                appendLog("拉起和平精英 (display=${r.displayId}): ${launchRes.body.trim().replace("\n", " ")}")
+
+                if (autoLaunchScript && settings.autoStartScript) {
+                    delay(1200)
+                    launchScriptOnly()
+                }
+            } catch (e: Throwable) {
+                appendLog("启动失败: ${e.message}")
+                _state.update { it.copy(busy = false, errorText = e.message ?: "启动失败") }
+                updateNotification()
+            }
+        }
+    }
+
+    private fun launchScriptOnly() {
+        val client = activeBackend?.result?.client ?: run {
+            appendLog("请先启动虚拟屏")
+            return
+        }
+        val settings = config.load()
+        stopRequested.set(false)
+        _state.update { it.copy(scriptPaused = false, errorText = "") }
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                AutoJsLauncher.prepareAndLaunch(
+                    context = this@VirtualDisplayService,
+                    daemon = client,
+                    targetScriptPath = settings.targetScriptPath,
+                    onLog = { appendLog(it) }
+                )
+            } catch (e: Throwable) {
+                appendLog("脚本启动失败: ${e.message}")
+                _state.update { it.copy(errorText = e.message ?: "脚本启动失败") }
+            }
+        }
+    }
+
+    private fun stopScriptOnly() {
+        stopRequested.set(true)
+        appendLog("已请求停止脚本")
+        _state.update { it.copy(scriptPaused = false, scriptStatusText = "正在停止...") }
+        updateNotification()
+    }
+
+    fun togglePause() {
+        if (!_state.value.vdRunning) return
+        val next = !_state.value.scriptPaused
+        _state.update { it.copy(scriptPaused = next) }
+        appendLog(if (next) "已暂停脚本（手操模式）" else "已恢复脚本运行")
+        updateNotification()
+    }
+
+    fun toggleMute() {
+        val client = activeBackend?.result?.client ?: return
+        val next = !_state.value.gameMuted
+        serviceScope.launch(Dispatchers.IO) {
+            if (next) config.setAudioMutedDirty(true)
+            val r = client.setMuted(AppConfig.PUBGM_PKG, next)
+            if (r.status == DaemonClient.STATUS_OK) {
+                if (!next) config.setAudioMutedDirty(false)
+                _state.update { it.copy(gameMuted = next) }
+                appendLog(if (next) "已静音游戏声音" else "已恢复游戏声音")
+                updateNotification()
+            } else {
+                if (next) config.setAudioMutedDirty(false)
+                appendLog("静音切换失败: ${r.body}")
+            }
+        }
+    }
+
+    fun relaunchGame() {
+        val r = activeBackend?.result ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            val resp = r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
+            appendLog("拉回游戏: ${resp.body.trim().replace("\n", " ")}")
+        }
+    }
+
+    fun sendKey(keyCode: Int) {
+        val client = activeBackend?.result?.client ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching { client.sendKey(keyCode) }
+                .onFailure { appendLog("按键注入失败: ${it.message}") }
+        }
+    }
+
+    fun sendTouch(maskedAction: Int, actionIndex: Int, ids: IntArray, xs: FloatArray, ys: FloatArray) {
+        val client = activeBackend?.result?.client ?: return
+        if (maskedAction == android.view.MotionEvent.ACTION_DOWN) {
+            if (config.load().autoPauseOnManualTouch && _state.value.scriptConnected && !_state.value.scriptPaused) {
+                _state.update { it.copy(scriptPaused = true) }
+                appendLog("检测到手操，已自动暂停脚本")
+                updateNotification()
+            }
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching { client.sendTouch(maskedAction, actionIndex, ids, xs, ys) }
+        }
+    }
+
+    private fun stopAllAndSelf() {
+        stopRequested.set(true)
+        appendLog("正在停止脚本、销毁虚拟屏并恢复游戏声音...")
+        _state.update { it.copy(busy = true) }
+        previewJob?.cancel()
+        releaseWakeLock()
+        val backend = activeBackend
+        activeBackend = null
+        serviceScope.launch {
+            if (backend != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { backend.stop() }
+                }
+            }
+            if (config.isAudioMutedDirty()) {
+                val restored = withContext(Dispatchers.IO) {
+                    PrivilegeHelper.restoreGameAudioDirect(
+                        this@VirtualDisplayService,
+                        AppConfig.PUBGM_PKG,
+                        config.load().privilegeMode
+                    )
+                }
+                if (restored.isSuccess) {
+                    config.setAudioMutedDirty(false)
+                }
+            }
+            PreviewHub.clear()
+            _state.update {
+                SessionUiState(logs = logBuffer.toList())
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun ensurePreviewLoop() {
+        if (previewJob?.isActive == true) return
+        previewJob = serviceScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val client = activeBackend?.result?.client
+                val consumers = previewConsumers
+                if (client == null || consumers.isEmpty()) {
+                    delay(120)
+                    continue
+                }
+                val maxW = consumers.values.maxOrNull() ?: 800
+                val intervalMs = if (consumers.containsKey("fullscreen")) 42L else 50L
+                val t0 = System.currentTimeMillis()
+                try {
+                    val frame = client.grabPreview(maxW, PreviewHub.lastSeq)
+                    if (frame != null) {
+                        PreviewHub.publish(frame)
+                    }
+                } catch (_: Throwable) {
+                    delay(200)
+                }
+                val elapsed = System.currentTimeMillis() - t0
+                if (elapsed < intervalMs) {
+                    delay(intervalMs - elapsed)
+                }
+            }
+        }
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(PowerManager::class.java)
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "autoeasypubgm:vd_keepalive").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(12 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
+    }
+
+    private fun appendLog(msg: String) {
+        android.util.Log.i("AutoEasyPubgm", msg)
+        val line = "[${timeFmt.format(Date())}] $msg"
+        synchronized(logBuffer) {
+            if (logBuffer.size >= 80) logBuffer.removeFirst()
+            logBuffer.addLast(line)
+            val snap = logBuffer.toList()
+            _state.update { it.copy(logs = snap) }
+        }
+    }
+
+    private fun ensureChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notif_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notif_channel_desc)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun updateNotification() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val s = _state.value
+        val openIntent = Intent(
+            this,
+            if (s.vdRunning) FullscreenViewerActivity::class.java else MainActivity::class.java
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val contentPi = PendingIntent.getActivity(
+            this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val pausePi = PendingIntent.getService(
+            this, 1,
+            Intent(this, VirtualDisplayService::class.java).setAction(ACTION_TOGGLE_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPi = PendingIntent.getService(
+            this, 2,
+            Intent(this, VirtualDisplayService::class.java).setAction(ACTION_STOP_ALL),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val title = when {
+            s.vdRunning && s.lostScore.isNotBlank() ->
+                "副屏 #${s.displayId} · ${s.lostScore} · ${s.currentLevel}"
+            s.vdRunning ->
+                "虚拟副屏 #${s.displayId} 运行中 (${s.backendKind})"
+            else -> "AutoEasyPubgm 待机"
+        }
+        val text = when {
+            s.scriptPaused -> "脚本已暂停（点击查看副屏手操）"
+            s.scriptStatusText.isNotBlank() -> s.scriptStatusText
+            s.vdRunning -> "${s.width}×${s.height} · ${if (s.gameMuted) "静音" else "有声"}"
+            else -> "正在准备..."
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_fg)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(contentPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(R.drawable.ic_fullscreen, "查看副屏", contentPi)
+
+        if (s.vdRunning) {
+            builder.addAction(
+                if (s.scriptPaused) R.drawable.ic_play else R.drawable.ic_pause,
+                if (s.scriptPaused) "恢复" else "暂停",
+                pausePi
+            )
+        }
+        builder.addAction(R.drawable.ic_close, "停止全部", stopPi)
+        return builder.build()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "autoeasypubgm_session"
+        const val NOTIF_ID = 1001
+
+        const val ACTION_START_ALL = "com.easypubgm.autoeasypubgm.START_ALL"
+        const val ACTION_START_VD_ONLY = "com.easypubgm.autoeasypubgm.START_VD_ONLY"
+        const val ACTION_START_SCRIPT = "com.easypubgm.autoeasypubgm.START_SCRIPT"
+        const val ACTION_STOP_SCRIPT = "com.easypubgm.autoeasypubgm.STOP_SCRIPT"
+        const val ACTION_TOGGLE_PAUSE = "com.easypubgm.autoeasypubgm.TOGGLE_PAUSE"
+        const val ACTION_TOGGLE_MUTE = "com.easypubgm.autoeasypubgm.TOGGLE_MUTE"
+        const val ACTION_RELAUNCH_GAME = "com.easypubgm.autoeasypubgm.RELAUNCH_GAME"
+        const val ACTION_SEND_BACK = "com.easypubgm.autoeasypubgm.SEND_BACK"
+        const val ACTION_STOP_ALL = "com.easypubgm.autoeasypubgm.STOP_ALL"
+
+        private val STATUS_REGEX = Regex("^\\[([^\\]]*)\\]\\[([^\\]]*)\\]\\s*(.*)$")
+
+        private val _state = MutableStateFlow(SessionUiState())
+        val state: StateFlow<SessionUiState> = _state.asStateFlow()
+
+        private val previewConsumers = ConcurrentHashMap<String, Int>()
+
+        @Volatile
+        var instance: VirtualDisplayService? = null
+            private set
+
+        fun registerPreviewConsumer(id: String, maxWidth: Int) {
+            previewConsumers[id] = maxWidth
+            instance?.ensurePreviewLoop()
+        }
+
+        fun unregisterPreviewConsumer(id: String) {
+            previewConsumers.remove(id)
+        }
+
+        fun dispatch(context: Context, action: String) {
+            val intent = Intent(context, VirtualDisplayService::class.java).setAction(action)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+}

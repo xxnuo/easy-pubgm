@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:keepScreenOn="true">
+
+    <com.easypubgm.autoeasypubgm.ui.VirtualScreenView
+        android:id="@+id/fullscreenScreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Draggable collapsible translucent floating toolbar -->
+    <LinearLayout
+        android:id="@+id/floatingBar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="20dp"
+        android:layout_marginTop="14dp"
+        android:background="@drawable/bg_floating_bar"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="4dp">
+
+        <ImageButton
+            android:id="@+id/btnBarHandle"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="折叠或展开工具栏"
+            android:padding="8dp"
+            android:src="@drawable/ic_collapse"
+            app:tint="@color/text_primary" />
+
+        <LinearLayout
+            android:id="@+id/barActions"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/tvFsStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:maxWidth="140dp"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:paddingHorizontal="6dp"
+                android:text="副屏运行中"
+                android:textColor="@color/text_primary"
+                android:textSize="11sp" />
+
+            <ImageButton
+                android:id="@+id/btnFsBack"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="返回键"
+                android:padding="8dp"
+                android:src="@drawable/ic_back"
+                app:tint="@color/text_primary" />
+
+            <ImageButton
+                android:id="@+id/btnFsPause"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="暂停或恢复脚本"
+                android:padding="8dp"
+                android:src="@drawable/ic_pause"
+                app:tint="@color/accent_amber" />
+
+            <ImageButton
+                android:id="@+id/btnFsMute"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="静音切换"
+                android:padding="8dp"
+                android:src="@drawable/ic_mute"
+                app:tint="@color/text_primary" />
+
+            <ImageButton
+                android:id="@+id/btnFsRelaunch"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="重拉游戏"
+                android:padding="8dp"
+                android:src="@drawable/ic_refresh"
+                app:tint="@color/text_primary" />
+
+            <ImageButton
+                android:id="@+id/btnFsExit"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="退出全屏"
+                android:padding="8dp"
+                android:src="@drawable/ic_close"
+                app:tint="@color/accent_red" />
+        </LinearLayout>
+    </LinearLayout>
+
+</FrameLayout>
