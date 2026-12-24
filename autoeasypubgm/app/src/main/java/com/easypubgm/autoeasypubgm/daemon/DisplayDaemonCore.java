@@ -992,6 +992,20 @@ public class DisplayDaemonCore {
                 return true;
             }
 
+            case "ALIVE": {
+                if (p.length < 2) {
+                    writeTextResp(dos, STATUS_ERR, "USAGE: ALIVE pkg");
+                    return true;
+                }
+                String res = runSh(
+                        "pids=$(pidof " + shQuote(p[1]) + " 2>/dev/null); " +
+                                "if [ -n \"$pids\" ]; then echo \"1 $pids\"; else echo 0; fi",
+                        5
+                ).trim();
+                writeTextResp(dos, STATUS_OK, res.startsWith("1") ? res : "0");
+                return true;
+            }
+
             case "MUTE": {
                 if (p.length < 3) {
                     writeTextResp(dos, STATUS_ERR, "USAGE: MUTE pkg 0|1");

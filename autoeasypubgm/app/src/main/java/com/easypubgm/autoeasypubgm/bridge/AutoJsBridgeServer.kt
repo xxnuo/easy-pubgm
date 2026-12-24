@@ -24,6 +24,8 @@ interface BridgeCallbacks {
     fun isStopRequested(): Boolean
     fun onScriptConnected(scriptPath: String)
     fun onScriptStatus(text: String)
+    fun onScriptActivity()
+    fun onWakeOcrRequested()
     fun onScriptDisconnected()
     fun onBridgeLog(msg: String)
 }
@@ -127,6 +129,7 @@ class AutoJsBridgeServer(
                             activeClients.incrementAndGet()
                         }
                         callbacks.onScriptConnected(arg.ifBlank { AppConfig.DEFAULT_SCRIPT_PATH })
+                        callbacks.onScriptActivity()
                         val json = JSONObject()
                             .put("displayId", info.first)
                             .put("width", info.second)
@@ -139,6 +142,7 @@ class AutoJsBridgeServer(
                     }
 
                     "STATE" -> {
+                        callbacks.onScriptActivity()
                         when {
                             callbacks.isStopRequested() -> writeText(dos, STATUS_STOP, "STOP")
                             callbacks.isPaused() -> writeText(dos, STATUS_PAUSED, "PAUSED")
@@ -147,6 +151,7 @@ class AutoJsBridgeServer(
                     }
 
                     "FRAME" -> {
+                        callbacks.onScriptActivity()
                         if (callbacks.isStopRequested()) {
                             writeText(dos, STATUS_STOP, "STOP")
                             continue
@@ -176,6 +181,7 @@ class AutoJsBridgeServer(
                     }
 
                     "TAP" -> {
+                        callbacks.onScriptActivity()
                         if (callbacks.isStopRequested()) {
                             writeText(dos, STATUS_STOP, "STOP")
                             continue
@@ -198,6 +204,7 @@ class AutoJsBridgeServer(
                     }
 
                     "PATH" -> {
+                        callbacks.onScriptActivity()
                         if (callbacks.isStopRequested()) {
                             writeText(dos, STATUS_STOP, "STOP")
                             continue
@@ -227,12 +234,20 @@ class AutoJsBridgeServer(
                     }
 
                     "STATUS" -> {
+                        callbacks.onScriptActivity()
                         callbacks.onScriptStatus(arg)
                         writeText(dos, STATUS_OK, "OK")
                     }
 
                     "LOG" -> {
+                        callbacks.onScriptActivity()
                         callbacks.onBridgeLog("[V2] $arg")
+                        writeText(dos, STATUS_OK, "OK")
+                    }
+
+                    "WAKE_OCR" -> {
+                        callbacks.onScriptActivity()
+                        callbacks.onWakeOcrRequested()
                         writeText(dos, STATUS_OK, "OK")
                     }
 

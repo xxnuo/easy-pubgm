@@ -120,8 +120,13 @@ class VirtualDisplayService : Service() {
     private var activeBackend: ActiveBackend? = null
     private var bridgeServer: AutoJsBridgeServer? = null
     private var previewJob: Job? = null
+    private var watchdogJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val stopRequested = AtomicBoolean(false)
+    @Volatile private var lastScriptActivityAt: Long = 0L
+    @Volatile private var scriptDisconnectedSince: Long = 0L
+    @Volatile private var lastWhitelistRefreshAt: Long = 0L
+    @Volatile private var lastWakeLockRenewAt: Long = 0L
     private val logBuffer = ArrayDeque<String>(80)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -147,6 +152,8 @@ class VirtualDisplayService : Service() {
 
             override fun onScriptConnected(scriptPath: String) {
                 stopRequested.set(false)
+                lastScriptActivityAt = System.currentTimeMillis()
+                scriptDisconnectedSince = 0L
                 appendLog("脚本已连接桥接: $scriptPath")
                 _state.update {
                     it.copy(
@@ -159,6 +166,7 @@ class VirtualDisplayService : Service() {
             }
 
             override fun onScriptStatus(text: String) {
+                lastScriptActivityAt = System.currentTimeMillis()
                 val trimmed = text.trim()
                 val m = STATUS_REGEX.find(trimmed)
                 _state.update { prev ->
@@ -179,7 +187,25 @@ class VirtualDisplayService : Service() {
                 updateNotification()
             }
 
+            override fun onScriptActivity() {
+                lastScriptActivityAt = System.currentTimeMillis()
+            }
+
+            override fun onWakeOcrRequested() {
+                val client = activeBackend?.result?.client ?: return
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val svcs = AutoJsLauncher.queryRapidOcrServices(this@VirtualDisplayService)
+                        client.wakeOcr(AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, svcs)
+                        appendLog("已响应脚本 WAKE_OCR 请求 (svcs=${svcs.size})")
+                    }.onFailure { e ->
+                        appendLog("响应 WAKE_OCR 失败: ${e.message}")
+                    }
+                }
+            }
+
             override fun onScriptDisconnected() {
+                scriptDisconnectedSince = System.currentTimeMillis()
                 appendLog("脚本已断开桥接")
                 _state.update {
                     it.copy(
@@ -219,6 +245,7 @@ class VirtualDisplayService : Service() {
     override fun onDestroy() {
         instance = null
         previewJob?.cancel()
+        watchdogJob?.cancel()
         releaseWakeLock()
         bridgeServer?.stop()
         val backend = activeBackend
@@ -284,6 +311,9 @@ class VirtualDisplayService : Service() {
                     }
                 }
                 appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR/PUBGM)")
+                lastWhitelistRefreshAt = System.currentTimeMillis()
+                lastScriptActivityAt = System.currentTimeMillis()
+                scriptDisconnectedSince = 0L
                 acquireWakeLock()
 
                 val muted = if (settings.muteGameAudio) {
@@ -317,6 +347,7 @@ class VirtualDisplayService : Service() {
                 }
                 updateNotification()
                 ensurePreviewLoop()
+                ensureWatchdogLoop()
 
                 // Start AutoJS6 before launching PUBGM so HyperOS AurogonImmobulusMode does not freeze PUBGM mid-splash
                 if (autoLaunchScript && settings.autoStartScript) {
@@ -355,6 +386,8 @@ class VirtualDisplayService : Service() {
         }
         val settings = config.load()
         stopRequested.set(false)
+        lastScriptActivityAt = System.currentTimeMillis()
+        scriptDisconnectedSince = 0L
         _state.update { it.copy(scriptPaused = false, errorText = "") }
         serviceScope.launch(Dispatchers.IO) {
             try {
@@ -441,6 +474,7 @@ class VirtualDisplayService : Service() {
         appendLog("正在停止脚本、销毁虚拟屏并恢复游戏声音...")
         _state.update { it.copy(busy = true) }
         previewJob?.cancel()
+        watchdogJob?.cancel()
         releaseWakeLock()
         val backend = activeBackend
         activeBackend = null
@@ -500,7 +534,106 @@ class VirtualDisplayService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
+    private fun ensureWatchdogLoop() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = serviceScope.launch(Dispatchers.IO) {
+            var pingFailCount = 0
+            while (isActive) {
+                delay(25_000L)
+                if (stopRequested.get()) continue
+                val backend = activeBackend ?: continue
+                val client = backend.result.client
+                val now = System.currentTimeMillis()
+                val settings = config.load()
+
+                if (now - lastWakeLockRenewAt >= 60 * 60 * 1000L) {
+                    acquireWakeLock(forceRenew = true)
+                }
+
+                if (!client.ping()) {
+                    pingFailCount++
+                    appendLog("看门狗: daemon ping 失败 ($pingFailCount/2)")
+                    if (pingFailCount >= 2) {
+                        pingFailCount = 0
+                        restartSessionAfterCrash()
+                        break
+                    }
+                    continue
+                }
+                pingFailCount = 0
+
+                if (!client.isPackageAlive(AppConfig.PUBGM_PKG)) {
+                    appendLog("看门狗: 检测到和平精英进程退出，正在重新拉起")
+                    runCatching {
+                        client.whitelistPackages(
+                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                        )
+                    }
+                    if (settings.muteGameAudio) {
+                        config.setAudioMutedDirty(true)
+                        runCatching { client.setMuted(AppConfig.PUBGM_PKG, true) }
+                    }
+                    runCatching { client.launchComponent(AppConfig.PUBGM_COMPONENT) }
+                        .onFailure { appendLog("看门狗: 重拉游戏失败: ${it.message}") }
+                }
+
+                val ui = _state.value
+                if (settings.autoStartScript && !stopRequested.get() && !ui.scriptPaused) {
+                    val disconnectedTooLong = !ui.scriptConnected &&
+                        scriptDisconnectedSince > 0L && (now - scriptDisconnectedSince) > 30_000L
+                    val hungTooLong = ui.scriptConnected &&
+                        lastScriptActivityAt > 0L && (now - lastScriptActivityAt) > 90_000L
+                    if (disconnectedTooLong || hungTooLong) {
+                        appendLog(
+                            if (disconnectedTooLong) "看门狗: 脚本断开超 30s，尝试重拉脚本"
+                            else "看门狗: 脚本超 90s 无心跳，尝试重拉脚本"
+                        )
+                        scriptDisconnectedSince = now
+                        lastScriptActivityAt = now
+                        withContext(Dispatchers.Main.immediate) {
+                            launchScriptOnly()
+                        }
+                    }
+                }
+
+                if (now - lastWhitelistRefreshAt >= 5 * 60 * 1000L) {
+                    lastWhitelistRefreshAt = now
+                    runCatching {
+                        client.whitelistPackages(
+                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun restartSessionAfterCrash() {
+        if (stopRequested.get()) return
+        serviceScope.launch {
+            if (stopRequested.get()) return@launch
+            appendLog("看门狗: 正在重建虚拟屏会话...")
+            val old = activeBackend
+            activeBackend = null
+            if (old != null) {
+                withContext(Dispatchers.IO) { runCatching { old.stop() } }
+            }
+            _state.update {
+                it.copy(
+                    busy = false,
+                    vdRunning = false,
+                    scriptConnected = false,
+                    scriptPaused = false
+                )
+            }
+            delay(1500)
+            if (!stopRequested.get()) {
+                startSession(autoLaunchScript = config.load().autoStartScript)
+            }
+        }
+    }
+
+    private fun acquireWakeLock(forceRenew: Boolean = false) {
         runCatching {
             if (wakeLock == null) {
                 val pm = getSystemService(PowerManager::class.java)
@@ -508,9 +641,10 @@ class VirtualDisplayService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
+            if (forceRenew || wakeLock?.isHeld == false) {
                 wakeLock?.acquire(12 * 60 * 60 * 1000L)
             }
+            lastWakeLockRenewAt = System.currentTimeMillis()
         }
     }
 

@@ -125,6 +125,11 @@ class DaemonClient(
 
     fun forceStop(pkg: String): DaemonResp = sendText("FORCE_STOP $pkg")
 
+    fun isPackageAlive(pkg: String): Boolean {
+        val r = runCatching { sendText("ALIVE $pkg") }.getOrNull() ?: return false
+        return r.status == STATUS_OK && r.body.trim().startsWith("1")
+    }
+
     fun setMuted(pkg: String, muted: Boolean): DaemonResp =
         sendText("MUTE $pkg ${if (muted) 1 else 0}")
 
