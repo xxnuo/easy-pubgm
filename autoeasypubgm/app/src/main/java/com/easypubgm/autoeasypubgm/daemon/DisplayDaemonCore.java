@@ -1,5 +1,6 @@
 package com.easypubgm.autoeasypubgm.daemon;
 
+import android.app.AppOpsManager;
 import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
@@ -14,6 +15,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -38,8 +41,10 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -124,6 +129,38 @@ public class DisplayDaemonCore {
     private final Set<String> mutedPackages = Collections.synchronizedSet(new HashSet<String>());
     // CPU affinity/nice tracking for guaranteed restore on cleanup (Root only)
     private final Set<String> throttledPackages = Collections.synchronizedSet(new HashSet<String>());
+    // DeviceIdle power-save whitelist tracking for guaranteed restore on cleanup
+    private final Set<String> whitelistedPackages = Collections.synchronizedSet(new HashSet<String>());
+
+    // Cached hidden Binder service proxies for zero-fork privileged operations
+    private static final Object sBinderLock = new Object();
+    private static boolean sServiceManagerChecked = false;
+    private static Method sGetServiceMethod;
+    private static boolean sPmChecked = false;
+    private static Object sPackageManager;
+    private static Method sPmGetUidLong;
+    private static Method sPmGetUidInt;
+    private static boolean sAppOpsChecked = false;
+    private static Object sAppOpsService;
+    private static Method sAppOpsSetMode;
+    private static boolean sDeviceIdleChecked = false;
+    private static Object sDeviceIdleController;
+    private static Method sIdleAddWhitelist;
+    private static Method sIdleRemoveWhitelist;
+    private static boolean sAmChecked = false;
+    private static Object sActivityManager;
+    private static Method sAmForceStop;
+    private static boolean sUsageChecked = false;
+    private static Object sUsageStatsManager;
+    private static Method sUsageSetInactive;
+    private static Method sUsageSetBucket;
+
+    private static final int OP_PLAY_AUDIO = resolveAppOpCode("OP_PLAY_AUDIO", "android:play_audio", 28);
+    private static final int OP_TAKE_AUDIO_FOCUS = resolveAppOpCode("OP_TAKE_AUDIO_FOCUS", "android:take_audio_focus", 32);
+    private static final int OP_WAKE_LOCK = resolveAppOpCode("OP_WAKE_LOCK", "android:wake_lock", 40);
+    private static final int OP_RUN_IN_BACKGROUND = resolveAppOpCode("OP_RUN_IN_BACKGROUND", "android:run_in_background", 63);
+    private static final int OP_RUN_ANY_IN_BACKGROUND = resolveAppOpCode("OP_RUN_ANY_IN_BACKGROUND", "android:run_any_in_background", 70);
+    private static final int STANDBY_BUCKET_ACTIVE = 10;
 
     // Lightweight pure-Java cgroup.freeze guard (0.8s)
     private volatile int[] watchedFreezeUids = new int[0];
@@ -222,6 +259,10 @@ public class DisplayDaemonCore {
         }
 
         initServices();
+        boolean nativeOk = NativeSys.ensureLoaded();
+        logErr("NativeSys loaded=" + nativeOk
+                + " src=" + NativeSys.getLoadSource()
+                + (NativeSys.getLoadError().isEmpty() ? "" : " err=" + NativeSys.getLoadError()));
         Context vdCtx = resolvePrivilegedContext();
         setupVirtualDisplay(vdCtx);
 
@@ -794,7 +835,496 @@ public class DisplayDaemonCore {
         }
     }
 
-    // ---- Privileged shell helpers ----
+    // ---- Native /proc, sysfs, and hidden Binder helpers ----
+
+    private static int resolveAppOpCode(String fieldName, String opStr, int fallback) {
+        try {
+            java.lang.reflect.Field f = AppOpsManager.class.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.getInt(null);
+        } catch (Throwable ignored) {}
+        try {
+            Method m = AppOpsManager.class.getMethod("strOpToOp", String.class);
+            Object v = m.invoke(null, opStr);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static IBinder getServiceBinder(String name) {
+        synchronized (sBinderLock) {
+            if (!sServiceManagerChecked) {
+                sServiceManagerChecked = true;
+                try {
+                    Class<?> smCls = Class.forName("android.os.ServiceManager");
+                    sGetServiceMethod = smCls.getMethod("getService", String.class);
+                } catch (Throwable t) {
+                    logErr("ServiceManager lookup failed: " + t.getMessage());
+                }
+            }
+            if (sGetServiceMethod == null) return null;
+            try {
+                return (IBinder) sGetServiceMethod.invoke(null, name);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static int resolvePackageUidNative(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return -1;
+        Method mLong;
+        Method mInt;
+        Object pm;
+        synchronized (sBinderLock) {
+            if (!sPmChecked) {
+                sPmChecked = true;
+                try {
+                    IBinder b = getServiceBinder("package");
+                    if (b != null) {
+                        Class<?> stub = Class.forName("android.content.pm.IPackageManager$Stub");
+                        sPackageManager = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                        if (sPackageManager != null) {
+                            try {
+                                sPmGetUidLong = sPackageManager.getClass().getMethod("getPackageUid", String.class, long.class, int.class);
+                            } catch (NoSuchMethodException ignored) {}
+                            try {
+                                sPmGetUidInt = sPackageManager.getClass().getMethod("getPackageUid", String.class, int.class, int.class);
+                            } catch (NoSuchMethodException ignored) {}
+                        }
+                    }
+                } catch (Throwable t) {
+                    logErr("IPackageManager init failed: " + t.getMessage());
+                }
+            }
+            pm = sPackageManager;
+            mLong = sPmGetUidLong;
+            mInt = sPmGetUidInt;
+        }
+        if (pm == null) return -1;
+        try {
+            if (mLong != null) {
+                Object v = mLong.invoke(pm, pkg, 0L, 0);
+                if (v instanceof Integer) return (Integer) v;
+            }
+            if (mInt != null) {
+                Object v = mInt.invoke(pm, pkg, 0, 0);
+                if (v instanceof Integer) return (Integer) v;
+            }
+        } catch (Throwable t) {
+            logErr("getPackageUid(" + pkg + ") failed: " + t.getMessage());
+        }
+        return -1;
+    }
+
+    private static boolean setAppOpModeNative(int opCode, int uid, String pkg, int mode) {
+        Object svc;
+        Method mSetMode;
+        synchronized (sBinderLock) {
+            if (!sAppOpsChecked) {
+                sAppOpsChecked = true;
+                try {
+                    IBinder b = getServiceBinder("appops");
+                    if (b != null) {
+                        Class<?> stub = Class.forName("com.android.internal.app.IAppOpsService$Stub");
+                        sAppOpsService = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                        if (sAppOpsService != null) {
+                            sAppOpsSetMode = sAppOpsService.getClass().getMethod(
+                                    "setMode", int.class, int.class, String.class, int.class
+                            );
+                        }
+                    }
+                } catch (Throwable t) {
+                    logErr("IAppOpsService init failed: " + t.getMessage());
+                }
+            }
+            svc = sAppOpsService;
+            mSetMode = sAppOpsSetMode;
+        }
+        if (svc == null || mSetMode == null || uid < 0) return false;
+        try {
+            mSetMode.invoke(svc, opCode, uid, pkg, mode);
+            return true;
+        } catch (Throwable t) {
+            logErr("IAppOpsService.setMode(" + opCode + "," + pkg + "," + mode + ") failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean initDeviceIdleLocked() {
+        if (!sDeviceIdleChecked) {
+            sDeviceIdleChecked = true;
+            try {
+                IBinder b = getServiceBinder("deviceidle");
+                if (b != null) {
+                    Class<?> stub = Class.forName("android.os.IDeviceIdleController$Stub");
+                    sDeviceIdleController = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                    if (sDeviceIdleController != null) {
+                        sIdleAddWhitelist = sDeviceIdleController.getClass().getMethod("addPowerSaveWhitelistApp", String.class);
+                        sIdleRemoveWhitelist = sDeviceIdleController.getClass().getMethod("removePowerSaveWhitelistApp", String.class);
+                    }
+                }
+            } catch (Throwable t) {
+                logErr("IDeviceIdleController init failed: " + t.getMessage());
+            }
+        }
+        return sDeviceIdleController != null;
+    }
+
+    private static boolean addDeviceIdleWhitelistNative(String pkg) {
+        Object svc;
+        Method m;
+        synchronized (sBinderLock) {
+            if (!initDeviceIdleLocked()) return false;
+            svc = sDeviceIdleController;
+            m = sIdleAddWhitelist;
+        }
+        if (m == null) return false;
+        try {
+            m.invoke(svc, pkg);
+            return true;
+        } catch (Throwable t) {
+            logErr("addPowerSaveWhitelistApp(" + pkg + ") failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean removeDeviceIdleWhitelistNative(String pkg) {
+        Object svc;
+        Method m;
+        synchronized (sBinderLock) {
+            if (!initDeviceIdleLocked()) return false;
+            svc = sDeviceIdleController;
+            m = sIdleRemoveWhitelist;
+        }
+        if (m == null) return false;
+        try {
+            m.invoke(svc, pkg);
+            return true;
+        } catch (Throwable t) {
+            logErr("removePowerSaveWhitelistApp(" + pkg + ") failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean forceStopPackageNative(String pkg) {
+        Object svc;
+        Method m;
+        synchronized (sBinderLock) {
+            if (!sAmChecked) {
+                sAmChecked = true;
+                try {
+                    IBinder b = getServiceBinder("activity");
+                    if (b != null) {
+                        Class<?> stub = Class.forName("android.app.IActivityManager$Stub");
+                        sActivityManager = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                        if (sActivityManager != null) {
+                            sAmForceStop = sActivityManager.getClass().getMethod("forceStopPackage", String.class, int.class);
+                        }
+                    }
+                } catch (Throwable t) {
+                    logErr("IActivityManager init failed: " + t.getMessage());
+                }
+            }
+            svc = sActivityManager;
+            m = sAmForceStop;
+        }
+        if (svc == null || m == null) return false;
+        try {
+            m.invoke(svc, pkg, 0);
+            return true;
+        } catch (Throwable t) {
+            logErr("forceStopPackage(" + pkg + ") failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static void setAppActiveNative(String pkg) {
+        Object svc;
+        Method mInactive;
+        Method mBucket;
+        synchronized (sBinderLock) {
+            if (!sUsageChecked) {
+                sUsageChecked = true;
+                try {
+                    IBinder b = getServiceBinder("usagestats");
+                    if (b != null) {
+                        Class<?> stub = Class.forName("android.app.usage.IUsageStatsManager$Stub");
+                        sUsageStatsManager = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                        if (sUsageStatsManager != null) {
+                            try {
+                                sUsageSetInactive = sUsageStatsManager.getClass().getMethod(
+                                        "setAppInactive", String.class, boolean.class, int.class
+                                );
+                            } catch (NoSuchMethodException ignored) {}
+                            try {
+                                sUsageSetBucket = sUsageStatsManager.getClass().getMethod(
+                                        "setAppStandbyBucket", String.class, int.class, int.class
+                                );
+                            } catch (NoSuchMethodException ignored) {}
+                        }
+                    }
+                } catch (Throwable t) {
+                    logErr("IUsageStatsManager init failed: " + t.getMessage());
+                }
+            }
+            svc = sUsageStatsManager;
+            mInactive = sUsageSetInactive;
+            mBucket = sUsageSetBucket;
+        }
+        if (svc == null) return;
+        if (mInactive != null) {
+            try {
+                mInactive.invoke(svc, pkg, false, 0);
+            } catch (Throwable t) {
+                logErr("setAppInactive(" + pkg + ") failed: " + t.getMessage());
+            }
+        }
+        if (mBucket != null) {
+            try {
+                mBucket.invoke(svc, pkg, STANDBY_BUCKET_ACTIVE, 0);
+            } catch (Throwable t) {
+                logErr("setAppStandbyBucket(" + pkg + ") failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private static boolean isAllDigits(String s) {
+        if (s == null || s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    private static List<Integer> findPidsByPackageJava(String pkg) {
+        List<Integer> pids = new ArrayList<>();
+        if (pkg == null || pkg.isEmpty()) return pids;
+        String[] entries = new File("/proc").list();
+        if (entries == null) return pids;
+        byte[] buf = new byte[256];
+        for (String name : entries) {
+            if (!isAllDigits(name)) continue;
+            File cmdFile = new File("/proc/" + name + "/cmdline");
+            try (FileInputStream fis = new FileInputStream(cmdFile)) {
+                int n = fis.read(buf);
+                if (n <= 0) continue;
+                int end = 0;
+                while (end < n && buf[end] != 0) end++;
+                String cmdline = new String(buf, 0, end, StandardCharsets.UTF_8).trim();
+                if (pkg.equals(cmdline)) {
+                    pids.add(Integer.parseInt(name));
+                }
+            } catch (Throwable ignored) {}
+        }
+        return pids;
+    }
+
+    private static boolean writeSysFile(File f, String content) {
+        try (FileOutputStream fos = new FileOutputStream(f, false)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String readFirstLine(File f) {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line = br.readLine();
+            return line != null ? line.trim() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static List<String> readAllLines(File f) {
+        List<String> lines = new ArrayList<>();
+        if (!f.isFile()) return lines;
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String t = line.trim();
+                if (!t.isEmpty()) lines.add(t);
+            }
+        } catch (Throwable ignored) {}
+        return lines;
+    }
+
+    private static boolean containsLine(File f, String target) {
+        if (!f.isFile()) return false;
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (target.equals(line.trim())) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void drainAeGameCgroupJava() {
+        File aeDir = new File("/dev/cpuctl/ae_game");
+        File aeProcs = new File(aeDir, "cgroup.procs");
+        File fgProcs = new File("/dev/cpuctl/foreground/cgroup.procs");
+        if (aeProcs.isFile() && fgProcs.exists()) {
+            for (String p : readAllLines(aeProcs)) {
+                writeSysFile(fgProcs, p + "\n");
+            }
+        }
+        if (aeDir.isDirectory()) {
+            aeDir.delete();
+        }
+    }
+
+    private static int unfreezePackagesJava(List<String> pkgs) {
+        int thawed = 0;
+        for (String pkg : pkgs) {
+            if (pkg == null || pkg.isEmpty()) continue;
+            for (int pid : findPidsByPackageJava(pkg)) {
+                String pidStr = Integer.toString(pid);
+                String cg = null;
+                for (String line : readAllLines(new File("/proc/" + pid + "/cgroup"))) {
+                    if (line.startsWith("0::")) {
+                        cg = line.substring(3).trim();
+                        break;
+                    }
+                }
+                int uid = -1;
+                String state = null;
+                for (String line : readAllLines(new File("/proc/" + pid + "/status"))) {
+                    if (line.startsWith("Uid:")) {
+                        String[] parts = line.substring(4).trim().split("\\s+");
+                        if (parts.length > 0 && isAllDigits(parts[0])) {
+                            uid = Integer.parseInt(parts[0]);
+                        }
+                    } else if (line.startsWith("State:")) {
+                        state = line.substring(6).trim();
+                    }
+                    if (uid >= 0 && state != null) break;
+                }
+
+                if (cg != null && cg.startsWith("/frozen")) {
+                    File uidProcs = uid >= 0 ? new File("/sys/fs/cgroup/uid_" + uid + "/cgroup.procs") : null;
+                    File unfrozenProcs = new File("/sys/fs/cgroup/unfrozen/cgroup.procs");
+                    File rootProcs = new File("/sys/fs/cgroup/cgroup.procs");
+                    if (uidProcs != null && uidProcs.canWrite() && writeSysFile(uidProcs, pidStr + "\n")) {
+                        thawed++;
+                    } else if (unfrozenProcs.canWrite() && writeSysFile(unfrozenProcs, pidStr + "\n")) {
+                        thawed++;
+                    } else if (rootProcs.canWrite() && writeSysFile(rootProcs, pidStr + "\n")) {
+                        thawed++;
+                    }
+                } else {
+                    if (cg != null && !cg.isEmpty()) {
+                        if (thawFreezeFile(new File("/sys/fs/cgroup" + cg + "/cgroup.freeze"))) thawed++;
+                        int slash = cg.lastIndexOf('/');
+                        if (slash > 0) {
+                            String parent = cg.substring(0, slash);
+                            if (parent.contains("/uid_")) {
+                                if (thawFreezeFile(new File("/sys/fs/cgroup" + parent + "/cgroup.freeze"))) thawed++;
+                            }
+                        }
+                    }
+                    if (uid >= 0) {
+                        thawed += unfreezeUidJava(uid);
+                    }
+                }
+
+                String[] freezerRoots = new String[]{"/sys/fs/cgroup/freezer", "/dev/freezer"};
+                for (String froot : freezerRoots) {
+                    File frozenProcs = new File(froot + "/frozen/cgroup.procs");
+                    if (containsLine(frozenProcs, pidStr)) {
+                        File ufProcs = new File(froot + "/unfrozen/cgroup.procs");
+                        File rtProcs = new File(froot + "/cgroup.procs");
+                        if (ufProcs.canWrite() && writeSysFile(ufProcs, pidStr + "\n")) {
+                            thawed++;
+                        } else if (rtProcs.canWrite() && writeSysFile(rtProcs, pidStr + "\n")) {
+                            thawed++;
+                        }
+                    }
+                }
+
+                if (state != null && state.startsWith("T")) {
+                    try {
+                        Os.kill(pid, OsConstants.SIGCONT);
+                        thawed++;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return thawed;
+    }
+
+    private boolean whitelistSinglePackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return true;
+        boolean idleOk = addDeviceIdleWhitelistNative(pkg);
+        int uid = resolvePackageUidNative(pkg);
+        boolean opsOk = false;
+        if (uid >= 0) {
+            boolean o1 = setAppOpModeNative(OP_RUN_IN_BACKGROUND, uid, pkg, AppOpsManager.MODE_ALLOWED);
+            boolean o2 = setAppOpModeNative(OP_RUN_ANY_IN_BACKGROUND, uid, pkg, AppOpsManager.MODE_ALLOWED);
+            boolean o3 = setAppOpModeNative(OP_WAKE_LOCK, uid, pkg, AppOpsManager.MODE_ALLOWED);
+            // Best-effort MIUI background/auto-start ops
+            try { setAppOpModeNative(10008, uid, pkg, AppOpsManager.MODE_ALLOWED); } catch (Throwable ignored) {}
+            try { setAppOpModeNative(10021, uid, pkg, AppOpsManager.MODE_ALLOWED); } catch (Throwable ignored) {}
+            opsOk = o1 && o2 && o3;
+        }
+        setAppActiveNative(pkg);
+        if (idleOk && opsOk) {
+            whitelistedPackages.add(pkg);
+            return true;
+        }
+        try {
+            String q = shQuote(pkg);
+            String fallbackCmd = "dumpsys deviceidle whitelist +" + q + " >/dev/null 2>&1; " +
+                    "cmd appops set " + q + " RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
+                    "cmd appops set " + q + " RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; " +
+                    "cmd appops set " + q + " WAKE_LOCK allow >/dev/null 2>&1; " +
+                    "cmd appops set " + q + " 10008 allow >/dev/null 2>&1; " +
+                    "cmd appops set " + q + " 10021 allow >/dev/null 2>&1; " +
+                    "am set-inactive " + q + " false >/dev/null 2>&1; " +
+                    "am set-standby-bucket " + q + " active >/dev/null 2>&1; echo OK";
+            runSh(fallbackCmd, 10);
+            whitelistedPackages.add(pkg);
+        } catch (Throwable t) {
+            logErr("Fallback whitelist failed for " + pkg + ": " + t.getMessage());
+        }
+        return false;
+    }
+
+    private boolean removeDeviceIdleWhitelist(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return true;
+        boolean nativeOk = removeDeviceIdleWhitelistNative(pkg);
+        if (!nativeOk) {
+            try {
+                runSh("dumpsys deviceidle whitelist -" + shQuote(pkg) + " >/dev/null 2>&1", 5);
+            } catch (Throwable t) {
+                logErr("Fallback unwhitelist failed for " + pkg + ": " + t.getMessage());
+            }
+        }
+        whitelistedPackages.remove(pkg);
+        return nativeOk;
+    }
+
+    private void restoreAllWhitelistedQuietly() {
+        String[] pkgs;
+        synchronized (whitelistedPackages) {
+            pkgs = whitelistedPackages.toArray(new String[0]);
+            whitelistedPackages.clear();
+        }
+        for (String pkg : pkgs) {
+            try {
+                boolean nativeOk = removeDeviceIdleWhitelist(pkg);
+                logErr("Removed deviceidle whitelist for " + pkg + " (native=" + (nativeOk ? 1 : 0) + ")");
+            } catch (Throwable t) {
+                logErr("Failed removing deviceidle whitelist for " + pkg + ": " + t);
+            }
+        }
+    }
+
+    // ---- Privileged shell helpers (fallback & low-frequency ops) ----
 
     private static String shQuote(String s) {
         return "'" + s.replace("'", "'\\''") + "'";
@@ -825,6 +1355,15 @@ public class DisplayDaemonCore {
 
     public static String restorePackageAudioStatic(String pkg) throws Exception {
         if (pkg == null || pkg.isEmpty()) return "ERR:EMPTY_PKG";
+        int uid = resolvePackageUidNative(pkg);
+        if (uid >= 0) {
+            boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, AppOpsManager.MODE_DEFAULT);
+            boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, AppOpsManager.MODE_DEFAULT);
+            if (ok1 && ok2) {
+                logErr("Audio appops(" + pkg + ") -> default (native)");
+                return "default";
+            }
+        }
         String res = runShStatic(
                 "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO default" +
                         " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS default",
@@ -835,16 +1374,30 @@ public class DisplayDaemonCore {
 
     private String setAudioMuted(String pkg, boolean muted) throws Exception {
         String mode = muted ? "ignore" : "default";
-        String res = runSh(
-                "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO " + mode +
-                        " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS " + mode,
-                10
-        );
-        if (!res.startsWith("ERR:")) {
-            if (muted) mutedPackages.add(pkg);
-            else mutedPackages.remove(pkg);
+        int modeInt = muted ? AppOpsManager.MODE_IGNORED : AppOpsManager.MODE_DEFAULT;
+        int uid = resolvePackageUidNative(pkg);
+        boolean ok = false;
+        if (uid >= 0) {
+            boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, modeInt);
+            boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, modeInt);
+            if (ok1 && ok2) {
+                logErr("Audio appops(" + pkg + ") -> " + mode + " (native)");
+                ok = true;
+            }
         }
-        return res.startsWith("ERR:") ? res : mode;
+        if (!ok) {
+            String res = runSh(
+                    "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO " + mode +
+                            " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS " + mode,
+                    10
+            );
+            if (res.startsWith("ERR:")) {
+                return res;
+            }
+        }
+        if (muted) mutedPackages.add(pkg);
+        else mutedPackages.remove(pkg);
+        return mode;
     }
 
     private void restoreAllMutedQuietly() {
@@ -883,7 +1436,7 @@ public class DisplayDaemonCore {
         return freqs;
     }
 
-    private static String computeAllCpuMaskHex() {
+    private static long computeAllCpuMaskLong() {
         long[] freqs = readCpuMaxFreqs();
         long allMask = 0L;
         for (int i = 0; i < freqs.length; i++) {
@@ -893,10 +1446,14 @@ public class DisplayDaemonCore {
             }
         }
         if (allMask == 0L) allMask = 0xFFL;
-        return Long.toHexString(allMask);
+        return allMask;
     }
 
-    private static String computePowerSaveCpuMaskHex() {
+    private static String computeAllCpuMaskHex() {
+        return Long.toHexString(computeAllCpuMaskLong());
+    }
+
+    private static long computePowerSaveCpuMaskLong() {
         long[] freqs = readCpuMaxFreqs();
         int cpuCount = 0;
         long allMask = 0L;
@@ -911,7 +1468,7 @@ public class DisplayDaemonCore {
             }
         }
         if (cpuCount <= 2 || minFreq == Long.MAX_VALUE || minFreq == maxFreq) {
-            return allMask == 0L ? "ff" : Long.toHexString(allMask);
+            return allMask == 0L ? 0xFFL : allMask;
         }
         long littleCap = (long) (minFreq * 1.05);
         long mask = 0L;
@@ -958,15 +1515,68 @@ public class DisplayDaemonCore {
             if (nonPrime != 0L) mask = nonPrime;
             else mask = allMask;
         }
-        return Long.toHexString(mask);
+        return mask;
+    }
+
+    private static String computePowerSaveCpuMaskHex() {
+        return Long.toHexString(computePowerSaveCpuMaskLong());
     }
 
     private String setCpuThrottled(String pkg, boolean enable) throws Exception {
         if (myUid != 0) return "OK skipped=non_root";
-        String mask = enable ? computePowerSaveCpuMaskHex() : computeAllCpuMaskHex();
+        long maskLong = enable ? computePowerSaveCpuMaskLong() : computeAllCpuMaskLong();
+        String mask = Long.toHexString(maskLong);
         int nice = enable ? 10 : 0;
-        int fastDelta = enable ? 10 : -10;
         int ioPrio = enable ? 7 : 4;
+
+        if (NativeSys.ensureLoaded()) {
+            int cnt = 0;
+            String ucl = "na";
+            if (enable && new File("/dev/cpuctl").isDirectory()) {
+                File cgDir = new File("/dev/cpuctl/ae_game");
+                cgDir.mkdirs();
+                writeSysFile(new File(cgDir, "cpu.uclamp.min"), "0\n");
+                writeSysFile(new File(cgDir, "cpu.uclamp.max"), "20\n");
+                writeSysFile(new File(cgDir, "cpu.uclamp.latency_sensitive"), "0\n");
+                writeSysFile(new File(cgDir, "cpu.shares"), "256\n");
+                String readUcl = readFirstLine(new File(cgDir, "cpu.uclamp.max"));
+                if (readUcl != null && !readUcl.isEmpty()) ucl = readUcl;
+            }
+            List<Integer> pids = findPidsByPackageJava(pkg);
+            File targetProcs = new File(enable
+                    ? "/dev/cpuctl/ae_game/cgroup.procs"
+                    : "/dev/cpuctl/foreground/cgroup.procs");
+            for (int pid : pids) {
+                writeSysFile(targetProcs, pid + "\n");
+                String[] taskNames = new File("/proc/" + pid + "/task").list();
+                if (taskNames != null) {
+                    for (String tidName : taskNames) {
+                        if (!isAllDigits(tidName)) continue;
+                        int tid = Integer.parseInt(tidName);
+                        if (NativeSys.nativeSetAffinity(tid, maskLong) == 0) {
+                            cnt++;
+                        }
+                        int curNice = NativeSys.nativeGetPriority(tid);
+                        if (curNice != NativeSys.PRIO_ERR && curNice != nice) {
+                            NativeSys.nativeSetPriority(tid, nice);
+                        }
+                    }
+                }
+                NativeSys.nativeSetIoPriority(NativeSys.IOPRIO_WHO_PROCESS, pid, NativeSys.IOPRIO_CLASS_BE, ioPrio);
+            }
+            if (enable) {
+                throttledPackages.add(pkg);
+                return "OK applied=" + cnt + " mask=0x" + mask + " uclamp=" + ucl + " nice=" + nice + " native=1";
+            } else {
+                throttledPackages.remove(pkg);
+                if (throttledPackages.isEmpty()) {
+                    drainAeGameCgroupJava();
+                }
+                return "OK applied=" + cnt + " mask=0x" + mask + " nice=" + nice + " native=1";
+            }
+        }
+
+        int fastDelta = enable ? 10 : -10;
         String threadLoop =
                 "  ts_ok=0; taskset -a -p \"$mask\" \"$pid\" >/dev/null 2>&1 && ts_ok=1; " +
                 "  bulk=\"\"; " +
@@ -1187,8 +1797,12 @@ public class DisplayDaemonCore {
                     writeTextResp(dos, STATUS_ERR, "USAGE: FORCE_STOP pkg");
                     return true;
                 }
-                String res = runSh("am force-stop " + shQuote(p[1]), 10);
-                writeTextResp(dos, res.startsWith("ERR:") ? STATUS_ERR : STATUS_OK, res);
+                if (forceStopPackageNative(p[1])) {
+                    writeTextResp(dos, STATUS_OK, "OK native=1");
+                } else {
+                    String res = runSh("am force-stop " + shQuote(p[1]), 10);
+                    writeTextResp(dos, res.startsWith("ERR:") ? STATUS_ERR : STATUS_OK, res);
+                }
                 return true;
             }
 
@@ -1197,12 +1811,16 @@ public class DisplayDaemonCore {
                     writeTextResp(dos, STATUS_ERR, "USAGE: ALIVE pkg");
                     return true;
                 }
-                String res = runSh(
-                        "pids=$(pidof " + shQuote(p[1]) + " 2>/dev/null); " +
-                                "if [ -n \"$pids\" ]; then echo \"1 $pids\"; else echo 0; fi",
-                        5
-                ).trim();
-                writeTextResp(dos, STATUS_OK, res.startsWith("1") ? res : "0");
+                List<Integer> pids = findPidsByPackageJava(p[1]);
+                if (pids.isEmpty()) {
+                    writeTextResp(dos, STATUS_OK, "0");
+                } else {
+                    StringBuilder sb = new StringBuilder("1");
+                    for (int pid : pids) {
+                        sb.append(' ').append(pid);
+                    }
+                    writeTextResp(dos, STATUS_OK, sb.toString());
+                }
                 return true;
             }
 
@@ -1222,22 +1840,34 @@ public class DisplayDaemonCore {
                     writeTextResp(dos, STATUS_ERR, "USAGE: WHITELIST pkg1 [pkg2 ...]");
                     return true;
                 }
-                StringBuilder cmd = new StringBuilder();
+                boolean allNative = true;
                 for (int i = 1; i < p.length; i++) {
                     String pkg = p[i];
                     if (pkg.isEmpty()) continue;
-                    cmd.append("dumpsys deviceidle whitelist +").append(shQuote(pkg)).append(" >/dev/null 2>&1; ")
-                            .append("cmd appops set ").append(shQuote(pkg)).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ")
-                            .append("cmd appops set ").append(shQuote(pkg)).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ")
-                            .append("cmd appops set ").append(shQuote(pkg)).append(" WAKE_LOCK allow >/dev/null 2>&1; ")
-                            .append("cmd appops set ").append(shQuote(pkg)).append(" 10008 allow >/dev/null 2>&1; ")
-                            .append("cmd appops set ").append(shQuote(pkg)).append(" 10021 allow >/dev/null 2>&1; ")
-                            .append("am set-inactive ").append(shQuote(pkg)).append(" false >/dev/null 2>&1; ")
-                            .append("am set-standby-bucket ").append(shQuote(pkg)).append(" active >/dev/null 2>&1; ");
+                    if (!whitelistSinglePackage(pkg)) {
+                        allNative = false;
+                    }
                 }
-                cmd.append("echo OK");
-                String res = runSh(cmd.toString(), 12);
-                writeTextResp(dos, STATUS_OK, res);
+                writeTextResp(dos, STATUS_OK, "OK native=" + (allNative ? 1 : 0));
+                return true;
+            }
+
+            case "UNWHITELIST": {
+                if (p.length < 2) {
+                    writeTextResp(dos, STATUS_ERR, "USAGE: UNWHITELIST pkg1 [pkg2 ...]");
+                    return true;
+                }
+                boolean allNative = true;
+                int removed = 0;
+                for (int i = 1; i < p.length; i++) {
+                    String pkg = p[i];
+                    if (pkg.isEmpty()) continue;
+                    if (!removeDeviceIdleWhitelist(pkg)) {
+                        allNative = false;
+                    }
+                    removed++;
+                }
+                writeTextResp(dos, STATUS_OK, "OK removed=" + removed + " native=" + (allNative ? 1 : 0));
                 return true;
             }
 
@@ -1246,65 +1876,12 @@ public class DisplayDaemonCore {
                     writeTextResp(dos, STATUS_ERR, "USAGE: UNFREEZE pkg1 [pkg2 ...]");
                     return true;
                 }
-                StringBuilder pkgs = new StringBuilder();
+                List<String> pkgs = new ArrayList<>();
                 for (int i = 1; i < p.length; i++) {
-                    if (p[i].isEmpty()) continue;
-                    if (pkgs.length() > 0) pkgs.append(' ');
-                    pkgs.append(shQuote(p[i]));
+                    if (!p[i].isEmpty()) pkgs.add(p[i]);
                 }
-                String cmd = "thawed=0; " +
-                        "for pkg in " + pkgs + "; do " +
-                        "  for pid in $(pidof \"$pkg\" 2>/dev/null); do " +
-                        "    cg=$(sed -n 's/^0:://p' \"/proc/$pid/cgroup\" 2>/dev/null); " +
-                        "    uid=$(sed -n 's/^Uid:[[:space:]]*\\([0-9]*\\).*/\\1/p' \"/proc/$pid/status\" 2>/dev/null); " +
-                        "    case \"$cg\" in /frozen*) " +
-                        "      if [ -n \"$uid\" ] && [ -w \"/sys/fs/cgroup/uid_${uid}/cgroup.procs\" ]; then " +
-                        "        echo \"$pid\" > \"/sys/fs/cgroup/uid_${uid}/cgroup.procs\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "      elif [ -w /sys/fs/cgroup/unfrozen/cgroup.procs ]; then " +
-                        "        echo \"$pid\" > /sys/fs/cgroup/unfrozen/cgroup.procs 2>/dev/null && thawed=$((thawed+1)); " +
-                        "      elif [ -w /sys/fs/cgroup/cgroup.procs ]; then " +
-                        "        echo \"$pid\" > /sys/fs/cgroup/cgroup.procs 2>/dev/null && thawed=$((thawed+1)); " +
-                        "      fi ;; " +
-                        "    *) " +
-                        "      if [ -n \"$cg\" ] && [ -f \"/sys/fs/cgroup${cg}/cgroup.freeze\" ] && [ \"$(cat \"/sys/fs/cgroup${cg}/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
-                        "        echo 0 > \"/sys/fs/cgroup${cg}/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "      fi; " +
-                        "      if [ -n \"$uid\" ]; then " +
-                        "        for ubase in \"/sys/fs/cgroup/uid_${uid}\" \"/sys/fs/cgroup/apps/uid_${uid}\"; do " +
-                        "          if [ -f \"$ubase/cgroup.freeze\" ] && [ \"$(cat \"$ubase/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
-                        "            echo 0 > \"$ubase/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "          fi; " +
-                        "          for pfreeze in \"$ubase\"/pid_*/cgroup.freeze; do " +
-                        "            if [ -f \"$pfreeze\" ] && [ \"$(cat \"$pfreeze\" 2>/dev/null)\" = \"1\" ]; then " +
-                        "              echo 0 > \"$pfreeze\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "            fi; " +
-                        "          done; " +
-                        "        done; " +
-                        "      fi; " +
-                        "      if [ -n \"$cg\" ]; then " +
-                        "        parent=\"/sys/fs/cgroup${cg%/*}\"; " +
-                        "        case \"$parent\" in */uid_*) " +
-                        "          if [ -f \"$parent/cgroup.freeze\" ] && [ \"$(cat \"$parent/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
-                        "            echo 0 > \"$parent/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "          fi ;; " +
-                        "        esac; " +
-                        "      fi ;; " +
-                        "    esac; " +
-                        "    for froot in /sys/fs/cgroup/freezer /dev/freezer; do " +
-                        "      if [ -f \"$froot/frozen/cgroup.procs\" ] && grep -qx \"$pid\" \"$froot/frozen/cgroup.procs\" 2>/dev/null; then " +
-                        "        if [ -w \"$froot/unfrozen/cgroup.procs\" ]; then " +
-                        "          echo \"$pid\" > \"$froot/unfrozen/cgroup.procs\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "        elif [ -w \"$froot/cgroup.procs\" ]; then " +
-                        "          echo \"$pid\" > \"$froot/cgroup.procs\" 2>/dev/null && thawed=$((thawed+1)); " +
-                        "        fi; " +
-                        "      fi; " +
-                        "    done; " +
-                        "    st=$(sed -n 's/^State:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p' \"/proc/$pid/status\" 2>/dev/null); " +
-                        "    case \"$st\" in T*) kill -CONT \"$pid\" 2>/dev/null && thawed=$((thawed+1)) ;; esac; " +
-                        "  done; " +
-                        "done; echo \"OK thawed=$thawed\"";
-                String res = runSh(cmd, 8);
-                writeTextResp(dos, STATUS_OK, res);
+                int thawed = unfreezePackagesJava(pkgs);
+                writeTextResp(dos, STATUS_OK, "OK thawed=" + thawed + " native=1");
                 return true;
             }
 
@@ -1524,6 +2101,7 @@ public class DisplayDaemonCore {
 
         restoreAllMutedQuietly();
         restoreAllThrottledQuietly();
+        restoreAllWhitelistedQuietly();
 
         synchronized (pendingLock) {
             if (pendingImage != null) {

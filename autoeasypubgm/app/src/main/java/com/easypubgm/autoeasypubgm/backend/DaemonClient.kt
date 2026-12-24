@@ -141,6 +141,9 @@ class DaemonClient(
     fun watchFreezeUids(uids: List<Int>): DaemonResp =
         sendText("WATCH_FREEZE ${uids.joinToString(" ")}")
 
+    fun unwhitelistPackages(pkgs: List<String>): DaemonResp =
+        sendText("UNWHITELIST ${pkgs.joinToString(" ")}")
+
     fun clearGameBoosterIfBg(pkg: String): DaemonResp = sendText("CLEAR_GB $pkg")
 
     fun setCpuThrottled(pkg: String, enable: Boolean): DaemonResp =

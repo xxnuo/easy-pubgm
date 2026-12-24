@@ -247,6 +247,9 @@ class VirtualDisplayService : Service() {
                     runCatching { backend.result.client.setCpuThrottled(AppConfig.PUBGM_PKG, false) }
                     gameThrottleApplied = false
                 }
+                runCatching {
+                    backend.result.client.unwhitelistPackages(listOf(packageName, AppConfig.PUBGM_PKG))
+                }
                 runCatching { backend.stop() }
                 if (dirty) {
                     if (PrivilegeHelper.restoreGameAudioRootBlocking(AppConfig.PUBGM_PKG)) {
@@ -563,6 +566,12 @@ class VirtualDisplayService : Service() {
                             appendLog("已恢复游戏 CPU (${res.body.trim()})")
                         }
                         gameThrottleApplied = false
+                    }
+                    val uwRes = runCatching {
+                        backend.result.client.unwhitelistPackages(listOf(packageName, AppConfig.PUBGM_PKG))
+                    }.getOrNull()
+                    if (uwRes != null) {
+                        appendLog("已撤销后台白名单 (${uwRes.body.trim()})")
                     }
                     runCatching { backend.stop() }
                 }
