@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">AutoEasyPubgm</string>
     <string name="notif_channel_name">虚拟副屏常驻服务</string>
-    <string name="notif_channel_desc">保持后台虚拟屏与脚本桥接持续运行</string>
+    <string name="notif_channel_desc">保持后台虚拟屏与原生托管持续运行</string>
 </resources>
