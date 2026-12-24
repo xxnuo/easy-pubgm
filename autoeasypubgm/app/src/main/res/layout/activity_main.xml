@@ -46,9 +46,11 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:background="@drawable/bg_pill"
+                        android:clickable="true"
+                        android:focusable="true"
                         android:paddingHorizontal="10dp"
                         android:paddingVertical="4dp"
-                        android:text="正在检测特权后端..."
+                        android:text="正在检测权限..."
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -106,15 +108,15 @@
                             android:layout_height="wrap_content"
                             android:layout_gravity="center"
                             android:gravity="center"
-                            android:text="虚拟副屏未启动\n点击下方「一键启动挂机」开始\n无需 AutoJS6 · 内置离线 PP-OCRv6"
+                            android:lineSpacingExtra="4dp"
+                            android:text="虚拟副屏未启动\n点击下方按钮开始后台挂机"
                             android:textColor="@color/text_muted"
                             android:textSize="14sp" />
 
-                        <!-- Top-right quick view action with explicit text -->
                         <LinearLayout
                             android:id="@+id/btnFullscreen"
                             android:layout_width="wrap_content"
-                            android:layout_height="38dp"
+                            android:layout_height="36dp"
                             android:layout_gravity="top|end"
                             android:layout_margin="10dp"
                             android:background="@drawable/bg_floating_bar"
@@ -122,11 +124,12 @@
                             android:focusable="true"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingHorizontal="12dp">
+                            android:paddingHorizontal="12dp"
+                            android:visibility="gone">
 
                             <ImageView
-                                android:layout_width="18dp"
-                                android:layout_height="18dp"
+                                android:layout_width="16dp"
+                                android:layout_height="16dp"
                                 android:contentDescription="@null"
                                 android:src="@drawable/ic_fullscreen"
                                 app:tint="@color/text_primary" />
@@ -134,8 +137,8 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="6dp"
-                                android:text="全屏操作"
+                                android:layout_marginStart="5dp"
+                                android:text="全屏"
                                 android:textColor="@color/text_primary"
                                 android:textSize="12sp"
                                 android:textStyle="bold" />
@@ -155,7 +158,7 @@
                             android:textSize="11sp" />
                     </FrameLayout>
 
-                    <!-- Script status bar -->
+                    <!-- Status strip -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -171,7 +174,7 @@
                             android:background="@drawable/bg_pill"
                             android:paddingHorizontal="10dp"
                             android:paddingVertical="3dp"
-                            android:text="托管未运行"
+                            android:text="待机"
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp" />
 
@@ -194,24 +197,42 @@
                             android:ellipsize="end"
                             android:gravity="end"
                             android:singleLine="true"
-                            android:text="支持直接在此画面点击操作"
+                            android:text="可在预览画面直接点击操作"
                             android:textColor="@color/text_secondary"
                             android:textSize="13sp" />
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
+            <!-- Compact active profile summary -->
+            <TextView
+                android:id="@+id/tvProfileSummary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_pill"
+                android:clickable="true"
+                android:ellipsize="end"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="7dp"
+                android:singleLine="true"
+                android:text="1280×576 8fps · 独立音量静音 · 低功耗限频"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
             <!-- Primary Start / Stop CTA -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnPrimaryToggle"
                 android:layout_width="match_parent"
                 android:layout_height="56dp"
-                android:layout_marginTop="14dp"
+                android:layout_marginTop="10dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:text="一键启动挂机（虚拟屏 + 游戏 + 原生托管）"
+                android:text="启动后台挂机"
                 android:textColor="@color/bg_root"
-                android:textSize="15sp"
+                android:textSize="16sp"
                 android:textStyle="bold"
                 app:backgroundTint="@color/accent_green"
                 app:cornerRadius="14dp" />
@@ -235,10 +256,10 @@
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnEnterFullscreen"
                         android:layout_width="match_parent"
-                        android:layout_height="50dp"
+                        android:layout_height="48dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
-                        android:text="进入全屏横屏操作副屏"
+                        android:text="全屏横屏操作副屏"
                         android:textColor="@color/text_primary"
                         android:textSize="14sp"
                         android:textStyle="bold"
@@ -250,6 +271,7 @@
                         app:iconSize="20dp"
                         app:iconTint="@color/text_primary" />
 
+                    <!-- Row 1: non-destructive primary controls -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -257,31 +279,10 @@
                         android:orientation="horizontal">
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnScriptToggle"
-                            style="@style/Widget.Material3.Button.TonalButton"
-                            android:layout_width="0dp"
-                            android:layout_height="50dp"
-                            android:layout_weight="1"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:paddingHorizontal="8dp"
-                            android:text="启动托管"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp"
-                            app:backgroundTint="@color/bg_surface"
-                            app:cornerRadius="12dp"
-                            app:icon="@drawable/ic_play"
-                            app:iconGravity="textStart"
-                            app:iconPadding="6dp"
-                            app:iconSize="18dp"
-                            app:iconTint="@color/accent_green" />
-
-                        <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnPauseToggle"
                             style="@style/Widget.Material3.Button.TonalButton"
                             android:layout_width="0dp"
-                            android:layout_height="50dp"
-                            android:layout_marginStart="8dp"
+                            android:layout_height="48dp"
                             android:layout_weight="1"
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
@@ -296,46 +297,17 @@
                             app:iconPadding="6dp"
                             app:iconSize="18dp"
                             app:iconTint="@color/accent_amber" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:orientation="horizontal">
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnRelaunchGame"
-                            style="@style/Widget.Material3.Button.TonalButton"
-                            android:layout_width="0dp"
-                            android:layout_height="50dp"
-                            android:layout_weight="1"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:paddingHorizontal="4dp"
-                            android:singleLine="true"
-                            android:text="重拉游戏"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp"
-                            app:backgroundTint="@color/bg_surface"
-                            app:cornerRadius="12dp"
-                            app:icon="@drawable/ic_refresh"
-                            app:iconGravity="textStart"
-                            app:iconPadding="4dp"
-                            app:iconSize="17dp"
-                            app:iconTint="@color/text_primary" />
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnMuteToggle"
                             style="@style/Widget.Material3.Button.TonalButton"
                             android:layout_width="0dp"
-                            android:layout_height="50dp"
+                            android:layout_height="48dp"
                             android:layout_marginStart="8dp"
                             android:layout_weight="1"
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
-                            android:paddingHorizontal="4dp"
-                            android:singleLine="true"
+                            android:paddingHorizontal="8dp"
                             android:text="静音游戏"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
@@ -343,16 +315,23 @@
                             app:cornerRadius="12dp"
                             app:icon="@drawable/ic_mute"
                             app:iconGravity="textStart"
-                            app:iconPadding="4dp"
-                            app:iconSize="17dp"
+                            app:iconPadding="6dp"
+                            app:iconSize="18dp"
                             app:iconTint="@color/text_primary" />
+                    </LinearLayout>
+
+                    <!-- Row 2: secondary controls (stop/relaunch ask confirmation) -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnSendBack"
                             style="@style/Widget.Material3.Button.TonalButton"
                             android:layout_width="0dp"
-                            android:layout_height="50dp"
-                            android:layout_marginStart="8dp"
+                            android:layout_height="46dp"
                             android:layout_weight="1"
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
@@ -360,13 +339,57 @@
                             android:singleLine="true"
                             android:text="副屏返回"
                             android:textColor="@color/text_primary"
-                            android:textSize="13sp"
+                            android:textSize="12sp"
                             app:backgroundTint="@color/bg_surface"
                             app:cornerRadius="12dp"
                             app:icon="@drawable/ic_back"
                             app:iconGravity="textStart"
                             app:iconPadding="4dp"
-                            app:iconSize="17dp"
+                            app:iconSize="16dp"
+                            app:iconTint="@color/text_primary" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnScriptToggle"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="0dp"
+                            android:layout_height="46dp"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:paddingHorizontal="4dp"
+                            android:singleLine="true"
+                            android:text="启动托管"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp"
+                            app:backgroundTint="@color/bg_surface"
+                            app:cornerRadius="12dp"
+                            app:icon="@drawable/ic_play"
+                            app:iconGravity="textStart"
+                            app:iconPadding="4dp"
+                            app:iconSize="16dp"
+                            app:iconTint="@color/accent_green" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnRelaunchGame"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="0dp"
+                            android:layout_height="46dp"
+                            android:layout_marginStart="8dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:paddingHorizontal="4dp"
+                            android:singleLine="true"
+                            android:text="重拉游戏"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp"
+                            app:backgroundTint="@color/bg_surface"
+                            app:cornerRadius="12dp"
+                            app:icon="@drawable/ic_refresh"
+                            app:iconGravity="textStart"
+                            app:iconPadding="4dp"
+                            app:iconSize="16dp"
                             app:iconTint="@color/text_primary" />
                     </LinearLayout>
                 </LinearLayout>

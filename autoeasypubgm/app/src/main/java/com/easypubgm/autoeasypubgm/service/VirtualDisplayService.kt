@@ -236,13 +236,21 @@ class VirtualDisplayService : Service() {
         releaseWakeLock()
         val backend = activeBackend
         activeBackend = null
-        val dirty = config.isAudioMutedDirty()
+        val dirtyInitial = config.isAudioMutedDirty()
         val mode = config.load().privilegeMode
         Thread({
             if (::botEngine.isInitialized) {
                 runCatching { botEngine.stop() }
             }
             if (backend != null) {
+                var dirty = dirtyInitial
+                if (dirty) {
+                    val ar = runCatching { backend.result.client.setMuted(AppConfig.PUBGM_PKG, false) }.getOrNull()
+                    if (ar != null && ar.status == DaemonClient.STATUS_OK) {
+                        config.setAudioMutedDirty(false)
+                        dirty = false
+                    }
+                }
                 if (gameThrottleApplied) {
                     runCatching { backend.result.client.setCpuThrottled(AppConfig.PUBGM_PKG, false) }
                     gameThrottleApplied = false
@@ -469,11 +477,28 @@ class VirtualDisplayService : Service() {
             if (r.status == DaemonClient.STATUS_OK) {
                 if (!next) config.setAudioMutedDirty(false)
                 _state.update { it.copy(gameMuted = next) }
-                appendLog(if (next) "已静音游戏声音" else "已恢复游戏声音")
+                appendLog(if (next) "已静音游戏声音 (${r.body.trim()})" else "已恢复游戏声音 (${r.body.trim()})")
                 updateNotification()
             } else {
                 if (next) config.setAudioMutedDirty(false)
                 appendLog("静音切换失败: ${r.body}")
+            }
+        }
+    }
+
+    suspend fun restoreAudioIfRunning(): Result<String>? {
+        val client = activeBackend?.result?.client ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val r = client.setMuted(AppConfig.PUBGM_PKG, false)
+                if (r.status != DaemonClient.STATUS_OK) {
+                    throw IllegalStateException(r.body)
+                }
+                config.setAudioMutedDirty(false)
+                _state.update { it.copy(gameMuted = false) }
+                appendLog("已恢复游戏声音 (${r.body.trim()})")
+                updateNotification()
+                r.body.trim()
             }
         }
     }
@@ -560,6 +585,13 @@ class VirtualDisplayService : Service() {
             withContext(Dispatchers.IO) {
                 runCatching { botEngine.stop() }
                 if (backend != null) {
+                    if (config.isAudioMutedDirty() || _state.value.gameMuted) {
+                        val audioRes = runCatching { backend.result.client.setMuted(AppConfig.PUBGM_PKG, false) }.getOrNull()
+                        if (audioRes != null && audioRes.status == DaemonClient.STATUS_OK) {
+                            config.setAudioMutedDirty(false)
+                            appendLog("已恢复游戏声音 (${audioRes.body.trim()})")
+                        }
+                    }
                     if (gameThrottleApplied) {
                         val res = runCatching { backend.result.client.setCpuThrottled(AppConfig.PUBGM_PKG, false) }.getOrNull()
                         if (res != null) {

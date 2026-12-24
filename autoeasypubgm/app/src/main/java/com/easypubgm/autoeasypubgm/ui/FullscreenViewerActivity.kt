@@ -13,6 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import com.easypubgm.autoeasypubgm.R
 import com.easypubgm.autoeasypubgm.databinding.ActivityFullscreenViewerBinding
 import com.easypubgm.autoeasypubgm.service.VirtualDisplayService
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.launch
 
 class FullscreenViewerActivity : AppCompatActivity() {
@@ -81,7 +82,14 @@ class FullscreenViewerActivity : AppCompatActivity() {
             VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_TOGGLE_MUTE)
         }
         binding.btnFsRelaunch.setOnClickListener {
-            VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_RELAUNCH_GAME)
+            MaterialAlertDialogBuilder(this)
+                .setTitle("确认重新拉起游戏？")
+                .setMessage("将把和平精英重新切回副屏前台，正在对局中时可能短暂打断画面。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认重拉") { _, _ ->
+                    VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_RELAUNCH_GAME)
+                }
+                .show()
         }
         binding.btnFsExit.setOnClickListener { finish() }
 

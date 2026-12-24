@@ -96,6 +96,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupListeners() {
         binding.btnSettings.setOnClickListener { showSettingsDialog() }
+        binding.tvPrivilegeBadge.setOnClickListener { showSettingsDialog() }
+        binding.tvProfileSummary.setOnClickListener { showSettingsDialog() }
 
         binding.previewView.onTouchMapped = { action, index, ids, xs, ys ->
             VirtualDisplayService.instance?.sendTouch(action, index, ids, xs, ys)
@@ -103,7 +105,7 @@ class MainActivity : AppCompatActivity() {
 
         val openFullscreen = View.OnClickListener {
             if (!VirtualDisplayService.state.value.vdRunning) {
-                Toast.makeText(this, "请先启动虚拟副屏", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请先启动后台挂机", Toast.LENGTH_SHORT).show()
                 return@OnClickListener
             }
             startActivity(Intent(this, FullscreenViewerActivity::class.java))
@@ -114,7 +116,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnPrimaryToggle.setOnClickListener {
             val s = VirtualDisplayService.state.value
             if (s.vdRunning) {
-                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_ALL)
+                confirmAction(
+                    title = "确认停止挂机？",
+                    message = "将停止自动托管、销毁后台虚拟屏，并自动恢复游戏声音、CPU 调度与后台白名单。",
+                    positiveText = "确认停止"
+                ) {
+                    VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_ALL)
+                }
             } else {
                 VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_ALL)
             }
@@ -125,7 +133,13 @@ class MainActivity : AppCompatActivity() {
             if (!s.vdRunning) {
                 VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_ALL)
             } else if (s.botRunning) {
-                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_SCRIPT)
+                confirmAction(
+                    title = "确认停止自动托管？",
+                    message = "将停止自动脚本，虚拟副屏和游戏会继续保留在后台运行。",
+                    positiveText = "停止托管"
+                ) {
+                    VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_SCRIPT)
+                }
             } else {
                 VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_SCRIPT)
             }
@@ -136,7 +150,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnRelaunchGame.setOnClickListener {
-            VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_RELAUNCH_GAME)
+            confirmAction(
+                title = "确认重新拉起游戏？",
+                message = "将把和平精英重新切回副屏前台，正在对局中时可能短暂打断画面。",
+                positiveText = "确认重拉"
+            ) {
+                VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_RELAUNCH_GAME)
+            }
         }
 
         binding.btnMuteToggle.setOnClickListener {
@@ -166,20 +186,21 @@ class MainActivity : AppCompatActivity() {
         binding.previewView.touchEnabled = s.vdRunning
 
         binding.tvPreviewPlaceholder.visibility = if (s.vdRunning) View.GONE else View.VISIBLE
+        binding.btnFullscreen.visibility = if (s.vdRunning) View.VISIBLE else View.GONE
         binding.tvMetaInfo.text = if (s.vdRunning) {
-            "Display #${s.displayId} · ${s.width}×${s.height} · ${s.backendKind}(uid=${s.backendUid}) · ${s.tier}"
+            "副屏 #${s.displayId} · ${s.width}×${s.height}"
         } else {
             "待机"
         }
 
         binding.btnPrimaryToggle.isEnabled = !s.busy
         if (s.vdRunning) {
-            binding.btnPrimaryToggle.text = if (s.busy) "正在停止..." else "停止全部并销毁虚拟屏"
+            binding.btnPrimaryToggle.text = if (s.busy) "正在停止..." else "停止挂机并关闭副屏"
             binding.btnPrimaryToggle.backgroundTintList =
                 ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_red))
             binding.btnPrimaryToggle.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
         } else {
-            binding.btnPrimaryToggle.text = if (s.busy) "正在启动..." else "一键启动挂机（虚拟屏 + 游戏 + 原生托管）"
+            binding.btnPrimaryToggle.text = if (s.busy) "正在启动..." else "启动后台挂机"
             binding.btnPrimaryToggle.backgroundTintList =
                 ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_green))
             binding.btnPrimaryToggle.setTextColor(ContextCompat.getColor(this, R.color.bg_root))
@@ -209,7 +230,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (s.scriptPaused) R.color.accent_green else R.color.accent_amber)
         )
 
-        binding.btnMuteToggle.text = if (s.gameMuted) "取消静音" else "静音游戏"
+        binding.btnMuteToggle.text = if (s.gameMuted) "恢复声音" else "静音游戏"
         binding.btnMuteToggle.setIconResource(
             if (s.gameMuted) R.drawable.ic_unmute else R.drawable.ic_mute
         )
@@ -229,7 +250,7 @@ class MainActivity : AppCompatActivity() {
                 binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
             }
             else -> {
-                binding.tvScriptBadge.text = "托管未运行"
+                binding.tvScriptBadge.text = "待机"
                 binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
             }
         }
@@ -243,6 +264,8 @@ class MainActivity : AppCompatActivity() {
             binding.tvScriptStatus.text = s.scriptStatusText
         } else if (s.vdRunning) {
             binding.tvScriptStatus.text = "可直接点击画面操作"
+        } else {
+            binding.tvScriptStatus.text = "可在预览画面直接点击操作"
         }
 
         binding.tvLogs.text = s.logs.joinToString("\n")
@@ -270,20 +293,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun confirmAction(
+        title: String,
+        message: String,
+        positiveText: String,
+        onConfirm: () -> Unit
+    ) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setNegativeButton("取消", null)
+            .setPositiveButton(positiveText) { _, _ -> onConfirm() }
+            .show()
+    }
+
+    private fun refreshProfileSummary() {
+        val c = config.load()
+        val parts = mutableListOf("${c.resolution.width}×${c.resolution.height} ${c.fps.toInt()}fps")
+        parts.add(if (c.muteGameAudio) "独立音量静音" else "保留游戏声音")
+        parts.add(if (c.throttleGameCpu) "低功耗限频" else "不限频")
+        binding.tvProfileSummary.text = parts.joinToString(" · ")
+    }
+
     private fun refreshPrivilegeBadge() {
+        refreshProfileSummary()
         lifecycleScope.launch {
             val avail = withContext(Dispatchers.IO) { PrivilegeHelper.checkAvailability() }
-            val parts = mutableListOf<String>()
-            if (avail.shizukuRunning) {
-                parts.add(
-                    if (avail.shizukuGranted) "Shizuku 已授权(uid=${avail.shizukuUid})"
-                    else "Shizuku 未授权"
-                )
-            } else {
-                parts.add("Shizuku 未运行")
+            binding.tvPrivilegeBadge.text = when {
+                avail.rootAvailable && avail.shizukuGranted -> "Root · Shizuku 已就绪"
+                avail.rootAvailable -> "Root 可用"
+                avail.shizukuGranted -> "Shizuku 已授权"
+                else -> "未授权，点此设置"
             }
-            parts.add(if (avail.rootAvailable) "Root 可用" else "无 Root")
-            binding.tvPrivilegeBadge.text = parts.joinToString(" · ")
         }
     }
 
@@ -328,7 +369,8 @@ class MainActivity : AppCompatActivity() {
         btnRestoreAudio.setOnClickListener {
             btnRestoreAudio.isEnabled = false
             lifecycleScope.launch {
-                val res = PrivilegeHelper.restoreGameAudioDirect(
+                val daemonRes = VirtualDisplayService.instance?.restoreAudioIfRunning()
+                val res = daemonRes ?: PrivilegeHelper.restoreGameAudioDirect(
                     this@MainActivity,
                     AppConfig.PUBGM_PKG,
                     config.load().privilegeMode
@@ -369,6 +411,8 @@ class MainActivity : AppCompatActivity() {
                     else -> ResolutionPreset.ID_ULTRA_POWER_SAVE
                 }
                 val chosenRes = ResolutionPreset.fromId(resId)
+                val needRestart = VirtualDisplayService.state.value.vdRunning &&
+                    (privMode != current.privilegeMode || chosenRes.id != current.resolution.id)
                 config.save(
                     current.copy(
                         privilegeMode = privMode,
@@ -383,7 +427,11 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
                 refreshPrivilegeBadge()
-                Toast.makeText(this, "设置已保存（分辨率/后端重启副屏生效）", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    if (needRestart) "设置已保存，重启虚拟屏后生效" else "设置已保存",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             .show()
     }

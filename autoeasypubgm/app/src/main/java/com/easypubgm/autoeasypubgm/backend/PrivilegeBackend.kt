@@ -143,8 +143,8 @@ object PrivilegeHelper {
 
         if (tryRoot) {
             return@withContext runCatching {
-                val cmd = "cmd appops set ${shQuote(pkg)} PLAY_AUDIO default" +
-                    " && cmd appops set ${shQuote(pkg)} TAKE_AUDIO_FOCUS default"
+                val cmd = "cmd appops set ${shQuote(pkg)} PLAY_AUDIO allow" +
+                    " && cmd appops set ${shQuote(pkg)} TAKE_AUDIO_FOCUS allow"
                 val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
                 val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText().trim()
                 val finished = proc.waitFor(6, TimeUnit.SECONDS)
@@ -153,7 +153,7 @@ object PrivilegeHelper {
                     throw IllegalStateException("Root 恢复超时")
                 }
                 if (proc.exitValue() != 0) throw IllegalStateException(out.ifBlank { "code=${proc.exitValue()}" })
-                "root:default"
+                "root:allow"
             }
         }
 
@@ -162,8 +162,8 @@ object PrivilegeHelper {
 
     fun restoreGameAudioRootBlocking(pkg: String): Boolean {
         return runCatching {
-            val cmd = "cmd appops set ${shQuote(pkg)} PLAY_AUDIO default" +
-                " && cmd appops set ${shQuote(pkg)} TAKE_AUDIO_FOCUS default"
+            val cmd = "cmd appops set ${shQuote(pkg)} PLAY_AUDIO allow" +
+                " && cmd appops set ${shQuote(pkg)} TAKE_AUDIO_FOCUS allow"
             val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             val finished = proc.waitFor(6, TimeUnit.SECONDS)
             if (!finished) {

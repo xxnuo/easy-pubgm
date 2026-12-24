@@ -6,6 +6,8 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.PixelFormat;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioPlaybackConfiguration;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Build;
@@ -43,8 +45,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -125,8 +129,9 @@ public class DisplayDaemonCore {
     private long manualDownTime = 0L;
     private final Random rng = new Random();
 
-    // Audio mute tracking for guaranteed restore on cleanup
+    // Audio mute & saved per-app volume tracking for guaranteed restore on cleanup
     private final Set<String> mutedPackages = Collections.synchronizedSet(new HashSet<String>());
+    private final Map<String, Float> savedAppVolumes = Collections.synchronizedMap(new HashMap<String, Float>());
     // CPU affinity/nice tracking for guaranteed restore on cleanup (Root only)
     private final Set<String> throttledPackages = Collections.synchronizedSet(new HashSet<String>());
     // DeviceIdle power-save whitelist tracking for guaranteed restore on cleanup
@@ -143,6 +148,11 @@ public class DisplayDaemonCore {
     private static boolean sAppOpsChecked = false;
     private static Object sAppOpsService;
     private static Method sAppOpsSetMode;
+    private static boolean sAudioChecked = false;
+    private static Object sAudioService;
+    private static Method sAudioGetPlayerVol;
+    private static Method sAudioSetPlayerVol;
+    private static Method sAudioGetActivePlaybacks;
     private static boolean sDeviceIdleChecked = false;
     private static Object sDeviceIdleController;
     private static Method sIdleAddWhitelist;
@@ -1353,51 +1363,235 @@ public class DisplayDaemonCore {
         return runShStatic(cmd, timeoutSec);
     }
 
+    private static boolean initAudioServiceLocked() {
+        if (!sAudioChecked) {
+            sAudioChecked = true;
+            try {
+                IBinder b = getServiceBinder("audio");
+                if (b != null) {
+                    Class<?> stub = Class.forName("android.media.IAudioService$Stub");
+                    sAudioService = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                    if (sAudioService != null) {
+                        try {
+                            sAudioGetPlayerVol = sAudioService.getClass().getMethod("getPlayerVolume", String.class);
+                        } catch (NoSuchMethodException ignored) {}
+                        try {
+                            sAudioSetPlayerVol = sAudioService.getClass().getMethod(
+                                    "setPlayerVolume", AudioPlaybackConfiguration.class, float.class
+                            );
+                        } catch (NoSuchMethodException ignored) {}
+                        try {
+                            sAudioGetActivePlaybacks = sAudioService.getClass().getMethod("getActivePlaybackConfigurations");
+                        } catch (NoSuchMethodException ignored) {}
+                    }
+                }
+            } catch (Throwable t) {
+                logErr("IAudioService init failed: " + t.getMessage());
+            }
+        }
+        return sAudioService != null;
+    }
+
+    private static float getAppVolumeNative(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return -1f;
+        Object svc;
+        Method mGet;
+        synchronized (sBinderLock) {
+            if (!initAudioServiceLocked()) return -1f;
+            svc = sAudioService;
+            mGet = sAudioGetPlayerVol;
+        }
+        if (mGet == null) return -1f;
+        try {
+            Object v = mGet.invoke(svc, pkg);
+            if (v instanceof Float) return (Float) v;
+        } catch (Throwable t) {
+            logErr("getPlayerVolume(" + pkg + ") failed: " + t.getMessage());
+        }
+        return -1f;
+    }
+
+    private static AudioPlaybackConfiguration buildApcForUid(int uid) {
+        Object svc;
+        Method mActive;
+        synchronized (sBinderLock) {
+            if (!initAudioServiceLocked()) return null;
+            svc = sAudioService;
+            mActive = sAudioGetActivePlaybacks;
+        }
+        if (mActive != null) {
+            try {
+                Object listObj = mActive.invoke(svc);
+                if (listObj instanceof List<?>) {
+                    Method mGetUid = AudioPlaybackConfiguration.class.getMethod("getClientUid");
+                    for (Object item : (List<?>) listObj) {
+                        if (!(item instanceof AudioPlaybackConfiguration)) continue;
+                        Object cUid = mGetUid.invoke(item);
+                        if (cUid instanceof Integer && ((Integer) cUid) == uid) {
+                            return (AudioPlaybackConfiguration) item;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        AudioAttributes attr = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                .build();
+        try {
+            Class<?> picCls = Class.forName("android.media.PlayerBase$PlayerIdCard");
+            Object pic = null;
+            for (Constructor<?> ctor : picCls.getDeclaredConstructors()) {
+                Class<?>[] pt = ctor.getParameterTypes();
+                if (pt.length == 3 && pt[0] == int.class && pt[1] == AudioAttributes.class) {
+                    ctor.setAccessible(true);
+                    pic = ctor.newInstance(0, attr, null);
+                    break;
+                } else if (pt.length == 4 && pt[0] == int.class && pt[1] == AudioAttributes.class && pt[3] == int.class) {
+                    ctor.setAccessible(true);
+                    pic = ctor.newInstance(0, attr, null, 0);
+                    break;
+                }
+            }
+            if (pic != null) {
+                Constructor<AudioPlaybackConfiguration> apcCtor = AudioPlaybackConfiguration.class
+                        .getDeclaredConstructor(picCls, int.class, int.class, int.class);
+                apcCtor.setAccessible(true);
+                return apcCtor.newInstance(pic, -1, uid, 0);
+            }
+        } catch (Throwable t) {
+            logErr("buildApcForUid(PlayerIdCard) failed: " + t.getMessage());
+        }
+
+        try {
+            Constructor<AudioPlaybackConfiguration> privCtor = AudioPlaybackConfiguration.class
+                    .getDeclaredConstructor(int.class);
+            privCtor.setAccessible(true);
+            AudioPlaybackConfiguration apc = privCtor.newInstance(-1);
+            java.lang.reflect.Field fUid = AudioPlaybackConfiguration.class.getDeclaredField("mClientUid");
+            fUid.setAccessible(true);
+            fUid.setInt(apc, uid);
+            java.lang.reflect.Field fAttr = AudioPlaybackConfiguration.class.getDeclaredField("mPlayerAttr");
+            fAttr.setAccessible(true);
+            fAttr.set(apc, attr);
+            return apc;
+        } catch (Throwable t) {
+            logErr("buildApcForUid(fallback) failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean setAppVolumeNative(String pkg, int uid, float targetVol) {
+        if (pkg == null || pkg.isEmpty() || uid < 0) return false;
+        Object svc;
+        Method mSet;
+        synchronized (sBinderLock) {
+            if (!initAudioServiceLocked()) return false;
+            svc = sAudioService;
+            mSet = sAudioSetPlayerVol;
+        }
+        if (mSet == null) return false;
+        try {
+            AudioPlaybackConfiguration apc = buildApcForUid(uid);
+            if (apc == null) return false;
+            mSet.invoke(svc, apc, targetVol);
+            float actual = getAppVolumeNative(pkg);
+            return actual >= 0f && Math.abs(actual - targetVol) <= 0.05f;
+        } catch (Throwable t) {
+            logErr("setPlayerVolume(" + pkg + "," + targetVol + ") failed: " + t.getMessage());
+            return false;
+        }
+    }
+
     public static String restorePackageAudioStatic(String pkg) throws Exception {
         if (pkg == null || pkg.isEmpty()) return "ERR:EMPTY_PKG";
         int uid = resolvePackageUidNative(pkg);
+        boolean volOk = (uid >= 0) && setAppVolumeNative(pkg, uid, 1.0f);
+        boolean opOk = false;
         if (uid >= 0) {
-            boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, AppOpsManager.MODE_DEFAULT);
-            boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, AppOpsManager.MODE_DEFAULT);
-            if (ok1 && ok2) {
-                logErr("Audio appops(" + pkg + ") -> default (native)");
-                return "default";
-            }
+            boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, AppOpsManager.MODE_ALLOWED);
+            boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, AppOpsManager.MODE_ALLOWED);
+            opOk = ok1 && ok2;
         }
-        String res = runShStatic(
-                "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO default" +
-                        " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS default",
-                10
-        );
-        return res.startsWith("ERR:") ? res : "default";
-    }
-
-    private String setAudioMuted(String pkg, boolean muted) throws Exception {
-        String mode = muted ? "ignore" : "default";
-        int modeInt = muted ? AppOpsManager.MODE_IGNORED : AppOpsManager.MODE_DEFAULT;
-        int uid = resolvePackageUidNative(pkg);
-        boolean ok = false;
-        if (uid >= 0) {
-            boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, modeInt);
-            boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, modeInt);
-            if (ok1 && ok2) {
-                logErr("Audio appops(" + pkg + ") -> " + mode + " (native)");
-                ok = true;
-            }
-        }
-        if (!ok) {
-            String res = runSh(
-                    "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO " + mode +
-                            " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS " + mode,
+        if (!opOk) {
+            String res = runShStatic(
+                    "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO allow" +
+                            " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS allow",
                     10
             );
             if (res.startsWith("ERR:")) {
                 return res;
             }
         }
-        if (muted) mutedPackages.add(pkg);
-        else mutedPackages.remove(pkg);
-        return mode;
+        logErr("Audio restored(" + pkg + ") -> appVol=1.0(ok=" + volOk + ") op=allow");
+        return volOk ? "appvol:1.0+allow" : "allow";
+    }
+
+    private String setAudioMuted(String pkg, boolean muted) throws Exception {
+        int uid = resolvePackageUidNative(pkg);
+        if (muted) {
+            float curVol = getAppVolumeNative(pkg);
+            if (curVol > 0.05f && !savedAppVolumes.containsKey(pkg)) {
+                savedAppVolumes.put(pkg, curVol);
+            }
+            if (uid >= 0 && setAppVolumeNative(pkg, uid, 0.0f)) {
+                // Heal any stuck PLAY_AUDIO ignore/default state so user volume panel always works.
+                boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, AppOpsManager.MODE_ALLOWED);
+                boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, AppOpsManager.MODE_ALLOWED);
+                if (!ok1 || !ok2) {
+                    runSh("cmd appops set " + shQuote(pkg) + " PLAY_AUDIO allow" +
+                            " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS allow", 6);
+                }
+                mutedPackages.add(pkg);
+                logErr("Audio appVolume(" + pkg + ") -> 0.0 (prev=" + (curVol >= 0f ? curVol : 1.0f) + ", native)");
+                return "appvol:0";
+            }
+            boolean ok = false;
+            if (uid >= 0) {
+                boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, AppOpsManager.MODE_IGNORED);
+                boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, AppOpsManager.MODE_IGNORED);
+                if (ok1 && ok2) {
+                    logErr("Audio appops(" + pkg + ") -> ignore (native fallback)");
+                    ok = true;
+                }
+            }
+            if (!ok) {
+                String res = runSh(
+                        "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO ignore" +
+                                " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS ignore",
+                        10
+                );
+                if (res.startsWith("ERR:")) {
+                    return res;
+                }
+            }
+            mutedPackages.add(pkg);
+            return "ignore";
+        } else {
+            Float saved = savedAppVolumes.remove(pkg);
+            float restoreVol = (saved != null && saved > 0.05f) ? saved : 1.0f;
+            boolean volOk = (uid >= 0) && setAppVolumeNative(pkg, uid, restoreVol);
+            boolean opOk = false;
+            if (uid >= 0) {
+                boolean ok1 = setAppOpModeNative(OP_PLAY_AUDIO, uid, pkg, AppOpsManager.MODE_ALLOWED);
+                boolean ok2 = setAppOpModeNative(OP_TAKE_AUDIO_FOCUS, uid, pkg, AppOpsManager.MODE_ALLOWED);
+                opOk = ok1 && ok2;
+            }
+            if (!opOk) {
+                String res = runSh(
+                        "cmd appops set " + shQuote(pkg) + " PLAY_AUDIO allow" +
+                                " && cmd appops set " + shQuote(pkg) + " TAKE_AUDIO_FOCUS allow",
+                        10
+                );
+                if (res.startsWith("ERR:")) {
+                    return res;
+                }
+            }
+            mutedPackages.remove(pkg);
+            logErr("Audio restored(" + pkg + ") -> appVol=" + restoreVol + "(ok=" + volOk + ") op=allow");
+            return volOk ? ("appvol:" + restoreVol) : "allow";
+        }
     }
 
     private void restoreAllMutedQuietly() {
@@ -1408,10 +1602,10 @@ public class DisplayDaemonCore {
         }
         for (String pkg : pkgs) {
             try {
-                String res = restorePackageAudioStatic(pkg);
-                logErr("Restored audio appops for " + pkg + " -> " + res);
+                String res = setAudioMuted(pkg, false);
+                logErr("Restored audio for " + pkg + " -> " + res);
             } catch (Throwable t) {
-                logErr("Failed restoring audio appops for " + pkg + ": " + t);
+                logErr("Failed restoring audio for " + pkg + ": " + t);
             }
         }
     }
