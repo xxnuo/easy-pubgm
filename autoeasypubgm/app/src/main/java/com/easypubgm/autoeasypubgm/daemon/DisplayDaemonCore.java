@@ -29,6 +29,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
@@ -122,6 +123,11 @@ public class DisplayDaemonCore {
 
     // Audio mute tracking for guaranteed restore on cleanup
     private final Set<String> mutedPackages = Collections.synchronizedSet(new HashSet<String>());
+
+    // Lightweight pure-Java cgroup.freeze guard (0.8s)
+    private volatile int[] watchedFreezeUids = new int[0];
+    private final AtomicLong autoThawCount = new AtomicLong(0L);
+    private Thread freezeGuardThread = null;
 
     public DisplayDaemonCore(boolean exitOnQuit) {
         this.exitOnQuit = exitOnQuit;
@@ -1109,6 +1115,27 @@ public class DisplayDaemonCore {
                 return true;
             }
 
+            case "WATCH_FREEZE": {
+                int[] uids = new int[Math.max(0, p.length - 1)];
+                int count = 0;
+                for (int i = 1; i < p.length; i++) {
+                    try {
+                        int u = Integer.parseInt(p[i]);
+                        if (u > 0) uids[count++] = u;
+                    } catch (NumberFormatException ignored) {}
+                }
+                int[] clean = new int[count];
+                System.arraycopy(uids, 0, clean, 0, count);
+                watchedFreezeUids = clean;
+                int thawed = 0;
+                for (int u : clean) {
+                    thawed += unfreezeUidJava(u);
+                }
+                startFreezeGuardIfNeeded();
+                writeTextResp(dos, STATUS_OK, "OK uids=" + count + " thawed=" + thawed);
+                return true;
+            }
+
             case "WAKE_OCR": {
                 if (p.length < 3) {
                     writeTextResp(dos, STATUS_ERR, "USAGE: WAKE_OCR autojsPkg rapidPkg [svc1,svc2]");
@@ -1274,11 +1301,82 @@ public class DisplayDaemonCore {
         }
     }
 
+    private static boolean thawFreezeFile(File f) {
+        if (!f.isFile()) return false;
+        try {
+            int b;
+            try (FileInputStream fis = new FileInputStream(f)) {
+                b = fis.read();
+            }
+            if (b != '1') return false;
+            try (FileOutputStream fos = new FileOutputStream(f, false)) {
+                fos.write('0');
+                fos.flush();
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static int unfreezeUidJava(int uid) {
+        int thawed = 0;
+        File[] bases = new File[]{
+                new File("/sys/fs/cgroup/apps/uid_" + uid),
+                new File("/sys/fs/cgroup/uid_" + uid)
+        };
+        for (File base : bases) {
+            if (!base.isDirectory()) continue;
+            if (thawFreezeFile(new File(base, "cgroup.freeze"))) thawed++;
+            File[] kids = base.listFiles();
+            if (kids != null) {
+                for (File child : kids) {
+                    if (child.isDirectory() && child.getName().startsWith("pid_")) {
+                        if (thawFreezeFile(new File(child, "cgroup.freeze"))) thawed++;
+                    }
+                }
+            }
+        }
+        return thawed;
+    }
+
+    private synchronized void startFreezeGuardIfNeeded() {
+        if (freezeGuardThread != null && freezeGuardThread.isAlive()) return;
+        freezeGuardThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!stopping.get()) {
+                    try {
+                        Thread.sleep(800L);
+                    } catch (InterruptedException e) {
+                        if (stopping.get()) break;
+                    }
+                    int[] uids = watchedFreezeUids;
+                    int thawed = 0;
+                    for (int u : uids) {
+                        thawed += unfreezeUidJava(u);
+                    }
+                    if (thawed > 0) {
+                        long total = autoThawCount.addAndGet(thawed);
+                        logErr("Auto-thawed " + thawed + " frozen cgroup(s) (total=" + total + ")");
+                    }
+                }
+            }
+        }, "ae-freeze-guard");
+        freezeGuardThread.setDaemon(true);
+        freezeGuardThread.start();
+    }
+
     public void cleanup() {
         stopping.set(true);
         running.set(false);
         if (!cleaned.compareAndSet(false, true)) {
             return;
+        }
+        Thread fgt = freezeGuardThread;
+        freezeGuardThread = null;
+        if (fgt != null) {
+            fgt.interrupt();
         }
 
         ServerSocket ss = serverSocket;

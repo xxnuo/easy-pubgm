@@ -316,19 +316,21 @@ class VirtualDisplayService : Service() {
                 }
 
                 // Exempt self, AutoJS6, RapidOCR, and PUBGM from HyperOS SmartPower / freezer
+                val managedPkgs = listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                val managedUids = managedPkgs.mapNotNull { pkg ->
+                    runCatching { packageManager.getApplicationInfo(pkg, 0).uid }.getOrNull()
+                }.distinct()
                 withContext(Dispatchers.IO) {
-                    runCatching {
-                        r.client.whitelistPackages(
-                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
-                        )
-                    }
-                    runCatching {
-                        r.client.unfreezePackages(
-                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
-                        )
+                    runCatching { r.client.whitelistPackages(managedPkgs) }
+                    runCatching { r.client.unfreezePackages(managedPkgs) }
+                    if (managedUids.isNotEmpty()) {
+                        runCatching { r.client.watchFreezeUids(managedUids) }
                     }
                 }
                 appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR/PUBGM)")
+                if (managedUids.isNotEmpty()) {
+                    appendLog("已启用内核防冻结守护 (${managedUids.size} UIDs, 0.8s)")
+                }
                 lastWhitelistRefreshAt = System.currentTimeMillis()
                 lastScriptActivityAt = System.currentTimeMillis()
                 scriptDisconnectedSince = 0L

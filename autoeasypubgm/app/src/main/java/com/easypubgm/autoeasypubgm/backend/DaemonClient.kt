@@ -139,6 +139,9 @@ class DaemonClient(
     fun unfreezePackages(pkgs: List<String>): DaemonResp =
         sendText("UNFREEZE ${pkgs.joinToString(" ")}")
 
+    fun watchFreezeUids(uids: List<Int>): DaemonResp =
+        sendText("WATCH_FREEZE ${uids.joinToString(" ")}")
+
     fun wakeOcr(autojsPkg: String, rapidPkg: String, services: List<String>): DaemonResp {
         val svcArg = if (services.isNotEmpty()) " ${services.joinToString(",")}" else ""
         return sendText("WAKE_OCR $autojsPkg $rapidPkg$svcArg")
