@@ -22,21 +22,28 @@ data class ResolutionPreset(
     val defaultFps: Float = 20f
 ) {
     companion object {
+        const val ID_ULTRA_POWER_SAVE = "1280x576"
         const val ID_AUTO_POWER_SAVE = "auto_power_save"
 
         val ALL = listOf(
             ResolutionPreset(
-                ID_AUTO_POWER_SAVE,
-                "自动省电（1920×864 @ 336dpi / 20fps，推荐）",
-                1920, 864, 336, 20f
+                ID_ULTRA_POWER_SAVE,
+                "超低占用（1280×576 @ 224dpi / 8fps，推荐挂机）",
+                1280, 576, 224, 8f
             ),
-            ResolutionPreset("1600x720", "1600×720 @ 280dpi / 20fps（极限省电）", 1600, 720, 280, 20f),
+            ResolutionPreset("1600x720", "1600×720 @ 280dpi / 12fps（省电清晰）", 1600, 720, 280, 12f),
+            ResolutionPreset(
+                ID_AUTO_POWER_SAVE,
+                "1920×864 @ 336dpi / 15fps（均衡）",
+                1920, 864, 336, 15f
+            ),
             ResolutionPreset("2400x1080", "2400×1080 @ 420dpi / 30fps（高清）", 2400, 1080, 420, 30f),
             ResolutionPreset("3200x1440", "3200×1440 @ 560dpi / 30fps（原屏高分）", 3200, 1440, 560, 30f)
         )
 
         fun fromId(id: String?): ResolutionPreset = when (id) {
-            "1920x864", ID_AUTO_POWER_SAVE, null, "" -> ALL.first()
+            null, "" -> ALL.first()
+            "1920x864", ID_AUTO_POWER_SAVE -> ALL.first { it.id == ID_AUTO_POWER_SAVE }
             else -> ALL.firstOrNull { it.id == id } ?: ALL.first()
         }
     }
@@ -50,7 +57,8 @@ data class AppSettings(
     val autoStartBot: Boolean,
     val autoPauseOnManualTouch: Boolean,
     val spawnEmoteEnabled: Boolean = true,
-    val autoLobbySetupEnabled: Boolean = true
+    val autoLobbySetupEnabled: Boolean = true,
+    val throttleGameCpu: Boolean = true
 )
 
 class AppConfig(context: Context) {
@@ -58,7 +66,7 @@ class AppConfig(context: Context) {
 
     fun load(): AppSettings {
         val preset = ResolutionPreset.fromId(
-            prefs.getString(KEY_RESOLUTION, ResolutionPreset.ID_AUTO_POWER_SAVE)
+            prefs.getString(KEY_RESOLUTION, ResolutionPreset.ID_ULTRA_POWER_SAVE)
         )
         return AppSettings(
             privilegeMode = PrivilegeMode.fromValue(prefs.getString(KEY_PRIVILEGE_MODE, PrivilegeMode.AUTO.value)),
@@ -68,7 +76,8 @@ class AppConfig(context: Context) {
             autoStartBot = prefs.getBoolean(KEY_AUTO_START_SCRIPT, true),
             autoPauseOnManualTouch = prefs.getBoolean(KEY_AUTO_PAUSE_TOUCH, true),
             spawnEmoteEnabled = prefs.getBoolean(KEY_SPAWN_EMOTE_ENABLED, true),
-            autoLobbySetupEnabled = prefs.getBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, true)
+            autoLobbySetupEnabled = prefs.getBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, true),
+            throttleGameCpu = prefs.getBoolean(KEY_THROTTLE_GAME_CPU, true)
         )
     }
 
@@ -82,6 +91,7 @@ class AppConfig(context: Context) {
             .putBoolean(KEY_AUTO_PAUSE_TOUCH, settings.autoPauseOnManualTouch)
             .putBoolean(KEY_SPAWN_EMOTE_ENABLED, settings.spawnEmoteEnabled)
             .putBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, settings.autoLobbySetupEnabled)
+            .putBoolean(KEY_THROTTLE_GAME_CPU, settings.throttleGameCpu)
             .apply()
     }
 
@@ -102,6 +112,7 @@ class AppConfig(context: Context) {
         private const val KEY_AUTO_PAUSE_TOUCH = "auto_pause_touch"
         private const val KEY_SPAWN_EMOTE_ENABLED = "spawn_emote_enabled"
         private const val KEY_AUTO_LOBBY_SETUP_ENABLED = "auto_lobby_setup_enabled"
+        private const val KEY_THROTTLE_GAME_CPU = "throttle_game_cpu"
         private const val KEY_AUDIO_MUTED_DIRTY = "audio_muted_dirty"
 
         const val PUBGM_PKG = "com.tencent.tmgp.pubgmhd"

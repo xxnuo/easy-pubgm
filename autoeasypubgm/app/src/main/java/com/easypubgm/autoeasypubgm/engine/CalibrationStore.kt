@@ -43,7 +43,7 @@ class CalibrationStore(context: Context) {
     private fun keyFor(w: Int, h: Int): String = "${w}x${h}"
 
     private fun findReferencePxPerDeg(targetW: Int): Pair<Double, Int>? {
-        val refs = listOf(3200 to 1440, 2400 to 1080, 1920 to 864)
+        val refs = listOf(3200 to 1440, 2400 to 1080, 1920 to 864, 1600 to 720)
         for ((rw, rh) in refs) {
             if (rw <= targetW) continue
             val raw = prefs.getString(keyFor(rw, rh), null) ?: continue

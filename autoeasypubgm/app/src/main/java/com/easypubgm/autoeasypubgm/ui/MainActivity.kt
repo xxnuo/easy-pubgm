@@ -316,11 +316,12 @@ class MainActivity : AppCompatActivity() {
 
         val rgRes = view.findViewById<RadioGroup>(R.id.rgResolution)
         when (current.resolution.id) {
-            ResolutionPreset.ID_AUTO_POWER_SAVE, "1920x864" -> rgRes.check(R.id.rbRes1920)
+            ResolutionPreset.ID_ULTRA_POWER_SAVE -> rgRes.check(R.id.rbRes1280)
             "1600x720" -> rgRes.check(R.id.rbRes1600)
+            ResolutionPreset.ID_AUTO_POWER_SAVE, "1920x864" -> rgRes.check(R.id.rbRes1920)
             "2400x1080" -> rgRes.check(R.id.rbRes2400)
             "3200x1440" -> rgRes.check(R.id.rbRes3200)
-            else -> rgRes.check(R.id.rbRes1920)
+            else -> rgRes.check(R.id.rbRes1280)
         }
 
         val btnRestoreAudio = view.findViewById<View>(R.id.btnRestoreAudio)
@@ -347,6 +348,7 @@ class MainActivity : AppCompatActivity() {
         val swAutoPause = view.findViewById<SwitchMaterial>(R.id.swAutoPauseTouch).apply { isChecked = current.autoPauseOnManualTouch }
         val swSpawnEmote = view.findViewById<SwitchMaterial>(R.id.swSpawnEmote).apply { isChecked = current.spawnEmoteEnabled }
         val swAutoLobbySetup = view.findViewById<SwitchMaterial>(R.id.swAutoLobbySetup).apply { isChecked = current.autoLobbySetupEnabled }
+        val swThrottleGameCpu = view.findViewById<SwitchMaterial>(R.id.swThrottleGameCpu).apply { isChecked = current.throttleGameCpu }
 
         MaterialAlertDialogBuilder(this)
             .setTitle("设置")
@@ -359,10 +361,12 @@ class MainActivity : AppCompatActivity() {
                     else -> PrivilegeMode.AUTO
                 }
                 val resId = when (rgRes.checkedRadioButtonId) {
+                    R.id.rbRes1280 -> ResolutionPreset.ID_ULTRA_POWER_SAVE
                     R.id.rbRes1600 -> "1600x720"
+                    R.id.rbRes1920 -> ResolutionPreset.ID_AUTO_POWER_SAVE
                     R.id.rbRes2400 -> "2400x1080"
                     R.id.rbRes3200 -> "3200x1440"
-                    else -> ResolutionPreset.ID_AUTO_POWER_SAVE
+                    else -> ResolutionPreset.ID_ULTRA_POWER_SAVE
                 }
                 val chosenRes = ResolutionPreset.fromId(resId)
                 config.save(
@@ -374,7 +378,8 @@ class MainActivity : AppCompatActivity() {
                         autoStartBot = swAutoBot.isChecked,
                         autoPauseOnManualTouch = swAutoPause.isChecked,
                         spawnEmoteEnabled = swSpawnEmote.isChecked,
-                        autoLobbySetupEnabled = swAutoLobbySetup.isChecked
+                        autoLobbySetupEnabled = swAutoLobbySetup.isChecked,
+                        throttleGameCpu = swThrottleGameCpu.isChecked
                     )
                 )
                 refreshPrivilegeBadge()

@@ -133,7 +133,9 @@ class VirtualDisplayService : Service() {
     private val userStoppedBot = AtomicBoolean(false)
     private val serviceStopping = AtomicBoolean(false)
     @Volatile private var lastWhitelistRefreshAt: Long = 0L
+    @Volatile private var lastThrottleRefreshAt: Long = 0L
     @Volatile private var lastWakeLockRenewAt: Long = 0L
+    @Volatile private var gameThrottleApplied: Boolean = false
     private val logBuffer = ArrayDeque<String>(80)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -143,7 +145,7 @@ class VirtualDisplayService : Service() {
         config = AppConfig(this)
         ensureChannel()
 
-        ocr = NativeOcr(this, numThreads = 2)
+        ocr = NativeOcr(this, numThreads = 1)
         calibStore = CalibrationStore(this)
         botEngine = NativeBotEngine(this, ocr, calibStore, object : NativeBotEngine.BotCallbacks {
             override fun onStateChanged(running: Boolean, paused: Boolean) {
@@ -346,10 +348,16 @@ class VirtualDisplayService : Service() {
                     r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
                 }
                 appendLog("拉起和平精英 (display=${r.displayId}): ${launchRes.body.trim().replace("\n", " ")}")
+                lastThrottleRefreshAt = 0L
+                gameThrottleApplied = false
                 serviceScope.launch(Dispatchers.IO) {
                     delay(1500)
                     if (!serviceStopping.get() && activeBackend === backend) {
                         clearGameBoosterIfBgQuietly(r.client)
+                    }
+                    delay(1500)
+                    if (!serviceStopping.get() && activeBackend === backend && config.load().throttleGameCpu) {
+                        applyGameThrottleQuietly(r.client, enable = true, logAlways = true)
                     }
                 }
 
@@ -473,6 +481,10 @@ class VirtualDisplayService : Service() {
             if (!serviceStopping.get() && activeBackend === backend) {
                 clearGameBoosterIfBgQuietly(r.client)
             }
+            delay(1500)
+            if (!serviceStopping.get() && activeBackend === backend && config.load().throttleGameCpu) {
+                applyGameThrottleQuietly(r.client, enable = true, logAlways = true)
+            }
         }
     }
 
@@ -480,6 +492,27 @@ class VirtualDisplayService : Service() {
         val resp = runCatching { client.clearGameBoosterIfBg(AppConfig.PUBGM_PKG) }.getOrNull()
         if (resp != null && resp.status == DaemonClient.STATUS_OK && resp.body.contains("cleared=1")) {
             appendLog("已解除副屏触发的主屏游戏防误触 (gb_boosting=0)")
+        }
+    }
+
+    private fun applyGameThrottleQuietly(client: DaemonClient, enable: Boolean, logAlways: Boolean = false) {
+        val resp = runCatching { client.setCpuThrottled(AppConfig.PUBGM_PKG, enable) }.getOrNull() ?: return
+        if (resp.status != DaemonClient.STATUS_OK) return
+        lastThrottleRefreshAt = System.currentTimeMillis()
+        if (resp.body.contains("skipped=non_root")) return
+        if (enable) {
+            val applied = THROTTLE_APPLIED_REGEX.find(resp.body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (applied > 0) {
+                if (logAlways || !gameThrottleApplied) {
+                    appendLog("已限制游戏后台核频 (${resp.body.trim()})")
+                }
+                gameThrottleApplied = true
+            }
+        } else {
+            if (logAlways || gameThrottleApplied) {
+                appendLog("已恢复游戏 CPU 亲和性与优先级 (${resp.body.trim()})")
+            }
+            gameThrottleApplied = false
         }
     }
 
@@ -555,7 +588,7 @@ class VirtualDisplayService : Service() {
                     continue
                 }
                 val maxW = consumers.values.maxOrNull() ?: 800
-                val intervalMs = if (consumers.containsKey("fullscreen")) 42L else 50L
+                val intervalMs = if (consumers.containsKey("fullscreen")) 66L else 100L
                 val t0 = System.currentTimeMillis()
                 try {
                     val frame = client.grabPreview(maxW, PreviewHub.lastSeq)
@@ -635,6 +668,14 @@ class VirtualDisplayService : Service() {
                     runCatching {
                         botEngine.start(r.client, r.width, r.height) { config.load() }
                     }.onFailure { appendLog("看门狗: 重启托管失败: ${it.message}") }
+                }
+
+                if (settings.throttleGameCpu) {
+                    if (now - lastThrottleRefreshAt >= 30_000L) {
+                        applyGameThrottleQuietly(client, enable = true, logAlways = false)
+                    }
+                } else if (gameThrottleApplied) {
+                    applyGameThrottleQuietly(client, enable = false, logAlways = true)
                 }
 
                 if (now - lastWhitelistRefreshAt >= 5 * 60 * 1000L) {
@@ -798,6 +839,7 @@ class VirtualDisplayService : Service() {
 
         private val STATUS_REGEX = Regex("^\\[([^\\]]*)\\]\\[([^\\]]*)\\]\\s*(.*)$")
         private val THAWED_REGEX = Regex("thawed=(\\d+)")
+        private val THROTTLE_APPLIED_REGEX = Regex("applied=(\\d+)")
 
         private val _state = MutableStateFlow(SessionUiState())
         val state: StateFlow<SessionUiState> = _state.asStateFlow()

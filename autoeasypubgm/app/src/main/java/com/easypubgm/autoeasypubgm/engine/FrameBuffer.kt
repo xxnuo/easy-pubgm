@@ -1,6 +1,7 @@
 package com.easypubgm.autoeasypubgm.engine
 
 import android.graphics.Bitmap
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -174,7 +175,44 @@ class FrameBuffer(val width: Int, val height: Int, val rgba: ByteArray) {
         return out
     }
 
+    fun sampleRoiLuma(
+        rect: IntRect,
+        gridW: Int = 16,
+        gridH: Int = 8,
+        out: ByteArray = ByteArray(gridW * gridH)
+    ): ByteArray {
+        val r = clampRect(rect)
+        if (r.w <= 0 || r.h <= 0 || gridW <= 0 || gridH <= 0) return out
+        val src = rgba
+        val rowStride = width * 4
+        var outIdx = 0
+        val maxIdx = out.size
+        for (gy in 0 until gridH) {
+            val sy = r.top + ((gy + 0.5) * r.h / gridH).toInt().coerceIn(0, r.h - 1)
+            val rowOff = sy * rowStride
+            for (gx in 0 until gridW) {
+                if (outIdx >= maxIdx) return out
+                val sx = r.left + ((gx + 0.5) * r.w / gridW).toInt().coerceIn(0, r.w - 1)
+                val idx = rowOff + sx * 4
+                val red = src[idx].toInt() and 0xFF
+                val green = src[idx + 1].toInt() and 0xFF
+                val blue = src[idx + 2].toInt() and 0xFF
+                out[outIdx++] = ((red * 77 + green * 150 + blue * 29) shr 8).toByte()
+            }
+        }
+        return out
+    }
+
     companion object {
+        fun meanAbsDiff(a: ByteArray, b: ByteArray, len: Int = minOf(a.size, b.size)): Double {
+            if (len <= 0) return 0.0
+            var sum = 0
+            for (i in 0 until len) {
+                sum += abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+            }
+            return sum.toDouble() / len.toDouble()
+        }
+
         fun rgbToOpenCvHsv(r: Int, g: Int, b: Int, outHsv: IntArray, off: Int = 0) {
             val maxVal = maxOf(r, maxOf(g, b))
             val minVal = minOf(r, minOf(g, b))

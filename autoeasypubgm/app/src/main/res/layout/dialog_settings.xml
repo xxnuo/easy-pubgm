@@ -87,17 +87,24 @@
             android:layout_marginTop="4dp">
 
             <RadioButton
-                android:id="@+id/rbRes1920"
+                android:id="@+id/rbRes1280"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="自动省电（1920×864 @ 336dpi / 20fps，推荐）"
+                android:text="超低占用（1280×576 @ 224dpi / 8fps，推荐挂机）"
                 android:textSize="13sp" />
 
             <RadioButton
                 android:id="@+id/rbRes1600"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="1600×720 @ 280dpi / 20fps（极限省电）"
+                android:text="1600×720 @ 280dpi / 12fps（省电清晰）"
+                android:textSize="13sp" />
+
+            <RadioButton
+                android:id="@+id/rbRes1920"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="1920×864 @ 336dpi / 15fps（均衡）"
                 android:textSize="13sp" />
 
             <RadioButton
@@ -158,6 +165,13 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="自动切换最低帧率与海岛四人单排"
+            android:textSize="13sp" />
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swThrottleGameCpu"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="限制游戏后台功耗（Root 核频上限+低优，退出自动恢复）"
             android:textSize="13sp" />
 
         <TextView

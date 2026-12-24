@@ -122,6 +122,8 @@ public class DisplayDaemonCore {
 
     // Audio mute tracking for guaranteed restore on cleanup
     private final Set<String> mutedPackages = Collections.synchronizedSet(new HashSet<String>());
+    // CPU affinity/nice tracking for guaranteed restore on cleanup (Root only)
+    private final Set<String> throttledPackages = Collections.synchronizedSet(new HashSet<String>());
 
     // Lightweight pure-Java cgroup.freeze guard (0.8s)
     private volatile int[] watchedFreezeUids = new int[0];
@@ -379,15 +381,21 @@ public class DisplayDaemonCore {
     private void setupVirtualDisplay(Context vdCtx) throws Exception {
         cachedFrame = new byte[width * height * 4];
 
-        readerThread = new HandlerThread("ae-imagereader");
+        readerThread = new HandlerThread("ae-imagereader", Process.THREAD_PRIORITY_BACKGROUND);
         readerThread.start();
         Handler readerHandler = new Handler(readerThread.getLooper());
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4);
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
         imageReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
             @Override
             public void onImageAvailable(ImageReader reader) {
                 if (stopping.get()) return;
+                synchronized (pendingLock) {
+                    if (pendingImage != null) {
+                        try { pendingImage.close(); } catch (Throwable ignored) {}
+                        pendingImage = null;
+                    }
+                }
                 Image fresh = null;
                 try {
                     fresh = reader.acquireLatestImage();
@@ -855,6 +863,175 @@ public class DisplayDaemonCore {
         }
     }
 
+    private static long[] readCpuMaxFreqs() {
+        long[] freqs = new long[16];
+        for (int i = 0; i < freqs.length; i++) {
+            File f = new File("/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq");
+            if (!f.isFile()) {
+                freqs[i] = -1L;
+                continue;
+            }
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                String line = br.readLine();
+                if (line != null) {
+                    freqs[i] = Long.parseLong(line.trim());
+                }
+            } catch (Throwable ignored) {
+                freqs[i] = -1L;
+            }
+        }
+        return freqs;
+    }
+
+    private static String computeAllCpuMaskHex() {
+        long[] freqs = readCpuMaxFreqs();
+        long allMask = 0L;
+        for (int i = 0; i < freqs.length; i++) {
+            File cpuDir = new File("/sys/devices/system/cpu/cpu" + i);
+            if (freqs[i] > 0L || cpuDir.isDirectory()) {
+                allMask |= (1L << i);
+            }
+        }
+        if (allMask == 0L) allMask = 0xFFL;
+        return Long.toHexString(allMask);
+    }
+
+    private static String computePowerSaveCpuMaskHex() {
+        long[] freqs = readCpuMaxFreqs();
+        int cpuCount = 0;
+        long allMask = 0L;
+        long minFreq = Long.MAX_VALUE;
+        long maxFreq = 0L;
+        for (int i = 0; i < freqs.length; i++) {
+            if (freqs[i] > 0L) {
+                cpuCount++;
+                allMask |= (1L << i);
+                if (freqs[i] < minFreq) minFreq = freqs[i];
+                if (freqs[i] > maxFreq) maxFreq = freqs[i];
+            }
+        }
+        if (cpuCount <= 2 || minFreq == Long.MAX_VALUE || minFreq == maxFreq) {
+            return allMask == 0L ? "ff" : Long.toHexString(allMask);
+        }
+        long littleCap = (long) (minFreq * 1.05);
+        long mask = 0L;
+        long secondFreq = Long.MAX_VALUE;
+        for (int i = 0; i < freqs.length; i++) {
+            if (freqs[i] <= 0L) continue;
+            if (freqs[i] <= littleCap) {
+                mask |= (1L << i);
+            } else if (freqs[i] < secondFreq) {
+                secondFreq = freqs[i];
+            }
+        }
+        // On 6+ core big.LITTLE SoCs, include 1 mid core alongside LITTLE cores so A510 does not redline at max voltage.
+        if (cpuCount >= 6 && secondFreq < Long.MAX_VALUE) {
+            long secondCap = (long) (secondFreq * 1.05);
+            for (int i = 0; i < freqs.length; i++) {
+                if (freqs[i] > littleCap && freqs[i] <= secondCap) {
+                    long candidate = mask | (1L << i);
+                    if (candidate != allMask && Long.bitCount(candidate) <= cpuCount / 2) {
+                        mask = candidate;
+                    }
+                    break;
+                }
+            }
+        } else if (Long.bitCount(mask) < 2 && secondFreq < Long.MAX_VALUE) {
+            long secondCap = (long) (secondFreq * 1.05);
+            long combined = 0L;
+            for (int i = 0; i < freqs.length; i++) {
+                if (freqs[i] > 0L && freqs[i] <= secondCap) {
+                    combined |= (1L << i);
+                }
+            }
+            if (combined != 0L && combined != allMask) {
+                mask = combined;
+            }
+        }
+        if (mask == 0L || mask == allMask) {
+            long nonPrime = 0L;
+            for (int i = 0; i < freqs.length; i++) {
+                if (freqs[i] > 0L && freqs[i] < maxFreq) {
+                    nonPrime |= (1L << i);
+                }
+            }
+            if (nonPrime != 0L) mask = nonPrime;
+            else mask = allMask;
+        }
+        return Long.toHexString(mask);
+    }
+
+    private String setCpuThrottled(String pkg, boolean enable) throws Exception {
+        if (myUid != 0) return "OK skipped=non_root";
+        String mask = enable ? computePowerSaveCpuMaskHex() : computeAllCpuMaskHex();
+        int nice = enable ? 10 : 0;
+        int ioPrio = enable ? 7 : 4;
+        String cmd;
+        if (enable) {
+            cmd = "pkg=" + shQuote(pkg) + "; mask=" + shQuote(mask) + "; cnt=0; ucl=na; " +
+                    "if [ -d /dev/cpuctl ]; then " +
+                    "  mkdir -p /dev/cpuctl/ae_game 2>/dev/null; " +
+                    "  echo 0 > /dev/cpuctl/ae_game/cpu.uclamp.min 2>/dev/null; " +
+                    "  echo 20 > /dev/cpuctl/ae_game/cpu.uclamp.max 2>/dev/null; " +
+                    "  echo 0 > /dev/cpuctl/ae_game/cpu.uclamp.latency_sensitive 2>/dev/null; " +
+                    "  echo 256 > /dev/cpuctl/ae_game/cpu.shares 2>/dev/null; " +
+                    "  [ -r /dev/cpuctl/ae_game/cpu.uclamp.max ] && ucl=$(cat /dev/cpuctl/ae_game/cpu.uclamp.max 2>/dev/null); " +
+                    "fi; " +
+                    "for pid in $(pidof \"$pkg\" 2>/dev/null); do " +
+                    "  [ -w /dev/cpuctl/ae_game/cgroup.procs ] && echo \"$pid\" > /dev/cpuctl/ae_game/cgroup.procs 2>/dev/null; " +
+                    "  for t in /proc/$pid/task/*; do " +
+                    "    tid=${t##*/}; " +
+                    "    taskset -p \"$mask\" \"$tid\" >/dev/null 2>&1 && cnt=$((cnt+1)); " +
+                    "    renice -n " + nice + " -p \"$tid\" >/dev/null 2>&1; " +
+                    "  done; " +
+                    "  ionice -c 2 -n " + ioPrio + " -p \"$pid\" >/dev/null 2>&1; " +
+                    "done; " +
+                    "echo \"OK applied=$cnt mask=0x$mask uclamp=$ucl nice=" + nice + "\"";
+        } else {
+            cmd = "pkg=" + shQuote(pkg) + "; mask=" + shQuote(mask) + "; cnt=0; " +
+                    "for pid in $(pidof \"$pkg\" 2>/dev/null); do " +
+                    "  [ -w /dev/cpuctl/foreground/cgroup.procs ] && echo \"$pid\" > /dev/cpuctl/foreground/cgroup.procs 2>/dev/null; " +
+                    "  for t in /proc/$pid/task/*; do " +
+                    "    tid=${t##*/}; " +
+                    "    taskset -p \"$mask\" \"$tid\" >/dev/null 2>&1 && cnt=$((cnt+1)); " +
+                    "    renice -n " + nice + " -p \"$tid\" >/dev/null 2>&1; " +
+                    "  done; " +
+                    "  ionice -c 2 -n " + ioPrio + " -p \"$pid\" >/dev/null 2>&1; " +
+                    "done; " +
+                    "echo \"OK applied=$cnt mask=0x$mask nice=" + nice + "\"";
+        }
+        String res = runSh(cmd, 8);
+        if (!res.startsWith("ERR:")) {
+            if (enable) {
+                throttledPackages.add(pkg);
+            } else {
+                throttledPackages.remove(pkg);
+                if (throttledPackages.isEmpty()) {
+                    try {
+                        runSh("rmdir /dev/cpuctl/ae_game 2>/dev/null || true", 3);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return res;
+    }
+
+    private void restoreAllThrottledQuietly() {
+        String[] pkgs;
+        synchronized (throttledPackages) {
+            pkgs = throttledPackages.toArray(new String[0]);
+            throttledPackages.clear();
+        }
+        for (String pkg : pkgs) {
+            try {
+                String res = setCpuThrottled(pkg, false);
+                logErr("Restored CPU affinity/nice for " + pkg + " -> " + res);
+            } catch (Throwable t) {
+                logErr("Failed restoring CPU affinity/nice for " + pkg + ": " + t);
+            }
+        }
+    }
+
     // ---- Protocol helpers ----
 
     private static void writeTextResp(DataOutputStream dos, int status, String text) throws Exception {
@@ -1135,6 +1312,17 @@ public class DisplayDaemonCore {
                 return true;
             }
 
+            case "THROTTLE": {
+                if (p.length < 3) {
+                    writeTextResp(dos, STATUS_ERR, "USAGE: THROTTLE pkg 0|1");
+                    return true;
+                }
+                boolean enable = "1".equals(p[2]) || "true".equalsIgnoreCase(p[2]);
+                String res = setCpuThrottled(p[1], enable);
+                writeTextResp(dos, res.startsWith("ERR:") ? STATUS_ERR : STATUS_OK, res);
+                return true;
+            }
+
             case "CLEAR_GB": {
                 if (p.length < 2) {
                     writeTextResp(dos, STATUS_ERR, "USAGE: CLEAR_GB pkg");
@@ -1148,7 +1336,7 @@ public class DisplayDaemonCore {
                         "  focus=$(dumpsys window displays 2>/dev/null | awk '/Display: mDisplayId=0/,/Display: mDisplayId=[^0]/' | grep -m1 'mCurrentFocus='); " +
                         "  case \"$focus\" in " +
                         "    *\"$pkg\"*) echo \"OK cleared=0\" ;; " +
-                        "    *) settings put secure gb_boosting 0 && settings put secure gb_boosting_pkg_name \"\" && echo \"OK cleared=1\" ;; " +
+                        "    *) settings put secure gb_boosting 0 && settings delete secure gb_boosting_pkg_name >/dev/null 2>&1 && echo \"OK cleared=1\" ;; " +
                         "  esac; " +
                         "else echo \"OK cleared=0\"; fi";
                 String res = runSh(cmd, 5);
@@ -1274,6 +1462,9 @@ public class DisplayDaemonCore {
         freezeGuardThread = new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                } catch (Throwable ignored) {}
                 while (!stopping.get()) {
                     try {
                         Thread.sleep(800L);
@@ -1315,6 +1506,7 @@ public class DisplayDaemonCore {
         }
 
         restoreAllMutedQuietly();
+        restoreAllThrottledQuietly();
 
         synchronized (pendingLock) {
             if (pendingImage != null) {

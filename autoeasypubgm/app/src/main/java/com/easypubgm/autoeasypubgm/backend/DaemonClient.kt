@@ -143,6 +143,9 @@ class DaemonClient(
 
     fun clearGameBoosterIfBg(pkg: String): DaemonResp = sendText("CLEAR_GB $pkg")
 
+    fun setCpuThrottled(pkg: String, enable: Boolean): DaemonResp =
+        sendText("THROTTLE $pkg ${if (enable) 1 else 0}")
+
     fun sendKey(keyCode: Int): DaemonResp = sendText("KEY $keyCode", useTouchChannel = true)
 
     fun sendTouch(maskedAction: Int, actionIndex: Int, ids: IntArray, xs: FloatArray, ys: FloatArray) {

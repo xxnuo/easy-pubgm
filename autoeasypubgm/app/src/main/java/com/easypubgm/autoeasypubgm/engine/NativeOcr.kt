@@ -19,9 +19,10 @@ data class OcrBox(
     val height: Int get() = bottom - top
 }
 
-class NativeOcr(private val context: Context, private val numThreads: Int = 2) {
+class NativeOcr(private val context: Context, private val numThreads: Int = 1) {
     private val lock = Any()
     private var engine: OcrEngine? = null
+    private var dummyOutput: Bitmap? = null
 
     fun ensureInitialized() {
         synchronized(lock) {
@@ -40,13 +41,14 @@ class NativeOcr(private val context: Context, private val numThreads: Int = 2) {
     ): List<OcrBox> {
         val r = if (region != null) frame.clampRect(region) else IntRect(0, 0, frame.width, frame.height)
         if (r.w <= 0 || r.h <= 0) return emptyList()
-        val scale2x = upscaleForLowRes && region != null && frame.height < 1100
+        val scale2x = upscaleForLowRes && region != null && frame.height < 1100 && maxOf(r.w, r.h) < maxSideLen
         val input = frame.cropToBitmap(r, scale2x = scale2x)
+        val effectiveMaxSideLen = if (scale2x) maxOf(maxSideLen, input.width, input.height) else maxSideLen
         return try {
             runDetect(
                 input = input,
                 padding = padding,
-                maxSideLen = maxSideLen,
+                maxSideLen = effectiveMaxSideLen,
                 offsetX = r.left,
                 offsetY = r.top,
                 scale = if (scale2x) 2.0 else 1.0,
@@ -86,60 +88,57 @@ class NativeOcr(private val context: Context, private val numThreads: Int = 2) {
         maxW: Int,
         maxH: Int,
     ): List<OcrBox> {
-        val output = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-        return try {
-            val result = synchronized(lock) {
-                val eng = engine ?: OcrEngine(context.applicationContext, numThreads).also { engine = it }
-                eng.detect(
-                    input = input,
-                    output = output,
-                    padding = padding,
-                    maxSideLen = maxSideLen,
-                    boxScoreThresh = 0.45f,
-                    boxThresh = 0.3f,
-                    unClipRatio = 2.0f,
-                    doAngle = false,
-                    mostAngle = false,
-                )
-            }
-            val blocks = result.textBlocks
-            if (blocks.isEmpty()) return emptyList()
-            val boxes = ArrayList<OcrBox>(blocks.size)
-            for (block in blocks) {
-                val label = block.text.trim()
-                if (label.isEmpty() || label.contains("][")) continue
-                val pts = block.boxPoint
-                if (pts.isEmpty()) continue
-                var minX = pts[0].x
-                var minY = pts[0].y
-                var maxX = minX
-                var maxY = minY
-                for (i in 1 until pts.size) {
-                    val p = pts[i]
-                    if (p.x < minX) minX = p.x
-                    if (p.y < minY) minY = p.y
-                    if (p.x > maxX) maxX = p.x
-                    if (p.y > maxY) maxY = p.y
-                }
-                val left = (offsetX + (minX / scale).roundToInt()).coerceIn(0, maxW)
-                val top = (offsetY + (minY / scale).roundToInt()).coerceIn(0, maxH)
-                val right = (offsetX + (maxX / scale).roundToInt()).coerceIn(left, maxW)
-                val bottom = (offsetY + (maxY / scale).roundToInt()).coerceIn(top, maxH)
-                boxes.add(
-                    OcrBox(
-                        label = label,
-                        confidence = block.boxScore,
-                        left = left,
-                        top = top,
-                        right = right,
-                        bottom = bottom,
-                    )
-                )
-            }
-            boxes
-        } finally {
-            if (!output.isRecycled) output.recycle()
+        val result = synchronized(lock) {
+            val eng = engine ?: OcrEngine(context.applicationContext, numThreads).also { engine = it }
+            val out = dummyOutput?.takeIf { !it.isRecycled }
+                ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also { dummyOutput = it }
+            eng.detect(
+                input = input,
+                output = out,
+                padding = padding,
+                maxSideLen = maxSideLen,
+                boxScoreThresh = 0.45f,
+                boxThresh = 0.3f,
+                unClipRatio = 2.0f,
+                doAngle = false,
+                mostAngle = false,
+            )
         }
+        val blocks = result.textBlocks
+        if (blocks.isEmpty()) return emptyList()
+        val boxes = ArrayList<OcrBox>(blocks.size)
+        for (block in blocks) {
+            val label = block.text.trim()
+            if (label.isEmpty() || label.contains("][")) continue
+            val pts = block.boxPoint
+            if (pts.isEmpty()) continue
+            var minX = pts[0].x
+            var minY = pts[0].y
+            var maxX = minX
+            var maxY = minY
+            for (i in 1 until pts.size) {
+                val p = pts[i]
+                if (p.x < minX) minX = p.x
+                if (p.y < minY) minY = p.y
+                if (p.x > maxX) maxX = p.x
+                if (p.y > maxY) maxY = p.y
+            }
+            val left = (offsetX + (minX / scale).roundToInt()).coerceIn(0, maxW)
+            val top = (offsetY + (minY / scale).roundToInt()).coerceIn(0, maxH)
+            val right = (offsetX + (maxX / scale).roundToInt()).coerceIn(left, maxW)
+            val bottom = (offsetY + (maxY / scale).roundToInt()).coerceIn(top, maxH)
+            boxes.add(
+                OcrBox(
+                    label = label,
+                    confidence = block.boxScore,
+                    left = left,
+                    top = top,
+                    right = right,
+                    bottom = bottom,
+                )
+            )
+        }
+        return boxes
     }
 
     companion object {

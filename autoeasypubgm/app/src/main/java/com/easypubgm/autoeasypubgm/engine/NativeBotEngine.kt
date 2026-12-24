@@ -74,6 +74,7 @@ class NativeBotEngine(
     private var totalLostScore: Int = 0
     private var currentLevel: String = ""
     private var scoreRecordedForMatch: Boolean = false
+    private var levelRecordedForMatch: Boolean = false
     private var startupGraceDone: Boolean = false
     private var lobbySetupDone: Boolean = false
     private var unknownDetectTicks: Int = 0
@@ -90,6 +91,7 @@ class NativeBotEngine(
         screenH = max(1, height)
         activePlan = null
         scoreRecordedForMatch = false
+        levelRecordedForMatch = false
         startupGraceDone = false
         lobbySetupDone = false
         unknownDetectTicks = 0
@@ -103,6 +105,9 @@ class NativeBotEngine(
         touchHeartbeat()
 
         callbacks.onStateChanged(true, false)
+        if (totalLostScore != 0 || currentLevel.isNotEmpty()) {
+            callbacks.onScoreUpdated(totalLostScore, currentLevel)
+        }
 
         val thread = Thread({
             runMainLoop(mySeq)
@@ -385,6 +390,9 @@ class NativeBotEngine(
 
     private fun runMainLoop(mySeq: Int) {
         try {
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            }
             tip("正在初始化离线 OCR...")
             touchHeartbeat()
             ocr.ensureInitialized()
@@ -1139,44 +1147,24 @@ class NativeBotEngine(
     // Settlement score / rank extraction & overlay helpers
     // =========================================================================
 
-    private fun extractMatchScore(results: List<OcrBox>): Int? {
-        if (results.isEmpty()) return null
-        for (box in results) {
-            val m = SCORE_SINGLE_RE.find(box.label)
-            if (m != null) {
-                val sign = if (m.groupValues[1] == "+") 1 else -1
-                return sign * m.groupValues[2].toInt()
-            }
-        }
-        val anchor = findMatch(results, "总积分") ?: return null
-        var bestVal: Int? = null
-        var bestDist = Double.MAX_VALUE
-        for (box in results) {
-            if (box === anchor) continue
-            val m2 = SCORE_DELTA_RE.find(box.label) ?: continue
-            val dx = abs(box.cx - anchor.cx).toDouble()
-            val dy = (box.cy - anchor.cy).toDouble()
-            if (dx < screenW * 0.14 && dy >= -screenH * 0.04 && dy < screenH * 0.14) {
-                val d = dx + abs(dy)
-                if (d < bestDist) {
-                    bestDist = d
-                    val sign = if (m2.groupValues[1] == "+") 1 else -1
-                    bestVal = sign * m2.groupValues[2].toInt()
-                }
-            }
-        }
-        return bestVal
-    }
+    private fun extractMatchScore(results: List<OcrBox>): Int? =
+        parseMatchScore(results, screenW, screenH)
 
-    private fun extractRankLevel(results: List<OcrBox>): String? {
-        for (box in results) {
-            val m = RANK_RE.find(box.label)
-            if (m != null) {
-                val tierShort = m.groupValues[1].substring(2)
-                return tierShort + m.groupValues[2]
-            }
+    private fun extractRankLevel(results: List<OcrBox>): String? =
+        parseRankLevel(results, screenW, screenH)
+
+    private fun logSettleOcr(results: List<OcrBox>, tag: String = "SETTLE_OCR") {
+        val interesting = results.filter { SETTLE_LOG_RE.containsMatchIn(it.label) }.take(14)
+        if (interesting.isEmpty()) {
+            log("[$tag] (no matching boxes, total=${results.size})")
+            return
         }
-        return null
+        val summary = interesting.joinToString(" | ") { b ->
+            val nx = fmt(b.cx.toDouble() / screenW, 2)
+            val ny = fmt(b.cy.toDouble() / screenH, 2)
+            "${b.label}@($nx,$ny)"
+        }
+        log("[$tag] $summary")
     }
 
     private fun findLeaveButton(frame: FrameBuffer, preferLeftOnly: Boolean): OcrBox? {
@@ -1777,6 +1765,7 @@ class NativeBotEngine(
 
         activePlan = null
         scoreRecordedForMatch = false
+        levelRecordedForMatch = false
         hasActiveMatch = true
         tip("准备开始游戏")
 
@@ -1804,6 +1793,12 @@ class NativeBotEngine(
         var startClicks = 0
         var missedFrames = 0
         val tlRoi = normRect(0.0, 0.0, 0.34, 0.36)
+        val prevTlSig = ByteArray(128)
+        val curTlSig = ByteArray(128)
+        var hasSig = false
+        var cachedTlRes: List<OcrBox> = emptyList()
+        var diffSkips = 0
+        var inMatchingQueue = false
 
         while (!shouldStop()) {
             if (nowMs() - enterAt > 180_000L) {
@@ -1814,7 +1809,20 @@ class NativeBotEngine(
                 sleepCancelable(400L)
                 continue
             }
-            val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
+            frame.sampleRoiLuma(tlRoi, out = curTlSig)
+            val tlRes = if (inMatchingQueue && hasSig && diffSkips < 3 &&
+                FrameBuffer.meanAbsDiff(prevTlSig, curTlSig) < ROI_DIFF_THRESH
+            ) {
+                diffSkips++
+                cachedTlRes
+            } else {
+                ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true).also {
+                    cachedTlRes = it
+                    System.arraycopy(curTlSig, 0, prevTlSig, 0, curTlSig.size)
+                    hasSig = true
+                    diffSkips = 0
+                }
+            }
             if (findMatch(tlRes, "剩余|舱内") != null) return BotState.ON_PLANE
             if (findMatch(tlRes, "人数") != null) return BotState.SPAWN_ISLAND
 
@@ -1830,10 +1838,13 @@ class NativeBotEngine(
                 clickMatch(startBtn, maxOffset = 8, clickTime = 70)
                 matchStartAt = nowMs()
                 missedFrames = 0
+                hasSig = false
+                inMatchingQueue = false
                 sleepCancelable(1200L)
             } else if (matchingBtn != null) {
                 startClicks = 0
                 missedFrames = 0
+                inMatchingQueue = true
                 if (nowMs() - matchStartAt > REMATCH_TIMEOUT_MS) {
                     tip("匹配超时重排")
                     clickMatch(matchingBtn, maxOffset = 6, clickTime = 70)
@@ -1843,9 +1854,12 @@ class NativeBotEngine(
                         findMatch(r2, "开始游戏")?.let { clickMatch(it, maxOffset = 8, clickTime = 70) }
                     }
                     matchStartAt = nowMs()
+                    hasSig = false
+                    inMatchingQueue = false
                     sleepCancelable(400L)
                 }
             } else {
+                inMatchingQueue = false
                 missedFrames++
                 if (missedFrames >= 8) return BotState.DETECT
             }
@@ -1856,9 +1870,17 @@ class NativeBotEngine(
 
     private fun handleSpawnIsland(): BotState {
         tip("出生岛等待登机")
+        scoreRecordedForMatch = false
+        levelRecordedForMatch = false
         val enterAt = nowMs()
         val tlRoi = normRect(0.0, 0.0, 0.34, 0.30)
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
+        val prevTlSig = ByteArray(128)
+        val curTlSig = ByteArray(128)
+        var hasSig = false
+        var cachedTlRes: List<OcrBox> = emptyList()
+        var diffSkips = 0
+        var lastTlHadPeople = false
 
         if (ensureCalib().joystick == null) {
             calibrateJoystickOnSpawn()
@@ -1877,12 +1899,29 @@ class NativeBotEngine(
                 sleepCancelable(500L)
                 continue
             }
-            val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
+            frame.sampleRoiLuma(tlRoi, out = curTlSig)
+            val tlRes = if (emoteDone && lastTlHadPeople && hasSig && diffSkips < 2 &&
+                FrameBuffer.meanAbsDiff(prevTlSig, curTlSig) < ROI_DIFF_THRESH
+            ) {
+                diffSkips++
+                cachedTlRes
+            } else {
+                ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true).also {
+                    cachedTlRes = it
+                    System.arraycopy(curTlSig, 0, prevTlSig, 0, curTlSig.size)
+                    hasSig = true
+                    diffSkips = 0
+                }
+            }
             if (findMatch(tlRes, "剩余|舱内") != null) return BotState.ON_PLANE
             if (isLobbyScreen(tlRes, frame)) return BotState.LOBBY
 
-            val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
-            if (findMatch(botRes, "继续|返回大厅|退出观战") != null) return BotState.SETTLEMENT
+            val hasPeople = findMatch(tlRes, "人数") != null
+            lastTlHadPeople = hasPeople
+            if (!hasPeople) {
+                val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
+                if (findMatch(botRes, "继续|返回大厅|退出观战") != null) return BotState.SETTLEMENT
+            }
 
             val sinceEnter = nowMs() - enterAt
             if (!emoteDone &&
@@ -1898,6 +1937,9 @@ class NativeBotEngine(
                     "ON_PLANE" -> return BotState.ON_PLANE
                     "DANCING", "DISABLED" -> emoteDone = true
                 }
+                hasSig = false
+                lastTlHadPeople = false
+                diffSkips = 0
             }
 
             sleepCancelable(SPAWN_POLL_MS)
@@ -1908,6 +1950,8 @@ class NativeBotEngine(
     private fun handleOnPlane(): BotState {
         tip("上飞机，开图规划航线")
         activePlan = null
+        scoreRecordedForMatch = false
+        levelRecordedForMatch = false
         hasActiveMatch = true
 
         // 1. Pre-map compass heading sampling
@@ -2140,6 +2184,8 @@ class NativeBotEngine(
 
     private fun handleFlying(): BotState {
         tip("离机等待动画 1.5s")
+        scoreRecordedForMatch = false
+        levelRecordedForMatch = false
         sleepCancelable(EXIT_PLANE_ANIM_WAIT_MS)
 
         val plan = activePlan
@@ -2169,6 +2215,7 @@ class NativeBotEngine(
         val flyStartAt = nowMs()
         var headingChecksDone = 0
         var nextHeadingCheckAt = 4_000L
+        var botTick = 0
         val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
 
@@ -2183,10 +2230,13 @@ class NativeBotEngine(
                     log("[FLY] water detected dive=${wRes.diveHit != null} float=${wRes.floatHit != null} -> DIVING")
                     return BotState.DIVING
                 }
-                val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
-                if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅") != null) {
-                    log("[FLY] settlement detected -> SETTLEMENT")
-                    return BotState.SETTLEMENT
+                val flyElapsed = nowMs() - flyStartAt
+                if (flyElapsed >= 15_000L && (botTick++ % 2 == 0)) {
+                    val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
+                    if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅") != null) {
+                        log("[FLY] settlement detected -> SETTLEMENT")
+                        return BotState.SETTLEMENT
+                    }
                 }
 
                 if (plan != null && headingChecksDone < 2 && (nowMs() - flyStartAt) >= nextHeadingCheckAt) {
@@ -2323,18 +2373,32 @@ class NativeBotEngine(
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
         val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
         val blRoi = normRect(0.04, 0.35, 0.38, 0.58)
+        val prevBotSig = ByteArray(128)
+        val curBotSig = ByteArray(128)
+        var hasSig = false
+        var diffSkips = 0
 
         while (!shouldStop()) {
             val frame = capture() ?: run {
                 sleepCancelable(800L)
                 continue
             }
-            val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
-            if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅|确定") != null) {
-                log("[DIVE] box reached in ${fmt((nowMs() - diveStartAt) / 1000.0, 1)}s -> SETTLEMENT")
-                return BotState.SETTLEMENT
+            val elapsed = nowMs() - diveStartAt
+            val maxSkips = if (elapsed < 25_000L) 2 else 1
+            frame.sampleRoiLuma(botRoi, out = curBotSig)
+            if (!(hasSig && diffSkips < maxSkips && FrameBuffer.meanAbsDiff(prevBotSig, curBotSig) < 2.5)) {
+                val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
+                System.arraycopy(curBotSig, 0, prevBotSig, 0, curBotSig.size)
+                hasSig = true
+                diffSkips = 0
+                if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅|确定") != null) {
+                    log("[DIVE] box reached in ${fmt(elapsed / 1000.0, 1)}s -> SETTLEMENT")
+                    return BotState.SETTLEMENT
+                }
+            } else {
+                diffSkips++
             }
-            if (recheckStage < recheckTimes.size && (nowMs() - diveStartAt) > recheckTimes[recheckStage]) {
+            if (recheckStage < recheckTimes.size && elapsed > recheckTimes[recheckStage]) {
                 val elapsedS = (recheckTimes[recheckStage] / 1000L).toInt()
                 recheckStage++
                 val sLocked = isSprintLocked(frame, blRoi)
@@ -2344,13 +2408,15 @@ class NativeBotEngine(
                     unlockSprintAndVerify(jc, blRoi)
                     val rm = pressDiveTarget(wRes.diveHit, wRes.floatHit)
                     log("[DIVE] resubmerge hold via $rm")
+                    hasSig = false
+                    diffSkips = 0
                 }
             }
-            if (nowMs() - diveStartAt > 110_000L) {
+            if (elapsed > 110_000L) {
                 log("[WARN] diving timeout 110s -> DETECT")
                 return BotState.DETECT
             }
-            sleepCancelable(DIVE_IDLE_POLL_MS)
+            sleepCancelable(if (elapsed < 25_000L) DIVE_EARLY_POLL_MS else DIVE_IDLE_POLL_MS)
         }
         return BotState.DETECT
     }
@@ -2360,7 +2426,8 @@ class NativeBotEngine(
         val settleStartAt = nowMs()
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
         val tlRoi = normRect(0.0, 0.0, 0.34, 0.36)
-        val scoreRoi = normRect(0.0, 0.0, 1.0, 0.52)
+        val scoreRoi = normRect(0.0, 0.0, 1.0, 0.85)
+        val scoreMaxSide = max(1280, screenW)
         val popupRoi = normRect(0.22, 0.28, 0.56, 0.52)
         var idleTicks = 0
 
@@ -2382,23 +2449,58 @@ class NativeBotEngine(
 
             if (btn != null) {
                 idleTicks = 0
-                if (!scoreRecordedForMatch || currentLevel.isEmpty()) {
-                    val infoRes = ocrDetect(frame, scoreRoi, maxSideLen = 640)
+                if (!scoreRecordedForMatch || !levelRecordedForMatch) {
+                    val infoRes = ocrDetect(frame, scoreRoi, maxSideLen = scoreMaxSide, upscaleForLowRes = false)
+                    logSettleOcr(infoRes)
                     var updated = false
-                    if (!scoreRecordedForMatch) {
-                        val sc = extractMatchScore(infoRes)
-                        if (sc != null) {
-                            totalLostScore += sc
-                            scoreRecordedForMatch = true
+
+                    if (!levelRecordedForMatch) {
+                        val lvl = extractRankLevel(infoRes)
+                        if (lvl != null) {
+                            currentLevel = lvl
+                            levelRecordedForMatch = true
                             updated = true
-                            log("[SCORE] match=$sc total=$totalLostScore")
+                            log("[RANK] level=$currentLevel")
                         }
                     }
-                    val lvl = extractRankLevel(infoRes)
-                    if (lvl != null && lvl != currentLevel) {
-                        currentLevel = lvl
-                        updated = true
+
+                    if (!scoreRecordedForMatch) {
+                        var bestSc = extractMatchScore(infoRes)
+                        val hasScoreAnchor = findMatch(infoRes, "总积分") != null
+                        if (bestSc != null || hasScoreAnchor) {
+                            var stable = false
+                            for (attempt in 1..2) {
+                                sleepCancelable(600L)
+                                if (shouldStop()) break
+                                val f2 = capture() ?: break
+                                val infoRes2 = ocrDetect(f2, scoreRoi, maxSideLen = scoreMaxSide, upscaleForLowRes = false)
+                                if (!levelRecordedForMatch) {
+                                    val lvl2 = extractRankLevel(infoRes2)
+                                    if (lvl2 != null) {
+                                        currentLevel = lvl2
+                                        levelRecordedForMatch = true
+                                        updated = true
+                                        log("[RANK] level=$currentLevel")
+                                    }
+                                }
+                                val sc2 = extractMatchScore(infoRes2)
+                                if (sc2 != null) {
+                                    if (bestSc != null && sc2 == bestSc) {
+                                        stable = true
+                                        break
+                                    }
+                                    bestSc = sc2
+                                }
+                            }
+                            if (bestSc != null) {
+                                totalLostScore += bestSc
+                                scoreRecordedForMatch = true
+                                updated = true
+                                log("[SCORE] match=$bestSc total=$totalLostScore stable=$stable")
+                            }
+                        }
                     }
+
                     if (updated) {
                         callbacks.onScoreUpdated(totalLostScore, currentLevel)
                     }
@@ -2446,12 +2548,14 @@ class NativeBotEngine(
     companion object {
         private const val MAP_WORK_SIZE = 320
         private const val REMATCH_TIMEOUT_MS = 35_000L
-        private const val DETECT_POLL_MS = 700L
-        private const val MATCH_POLL_MS = 1000L
-        private const val SPAWN_POLL_MS = 1100L
-        private const val FLY_POLL_MS = 1200L
+        private const val DETECT_POLL_MS = 1000L
+        private const val MATCH_POLL_MS = 1500L
+        private const val SPAWN_POLL_MS = 1600L
+        private const val FLY_POLL_MS = 1500L
         private const val DIVE_HOLD_MS = 2300
-        private const val DIVE_IDLE_POLL_MS = 2500L
+        private const val DIVE_IDLE_POLL_MS = 3000L
+        private const val DIVE_EARLY_POLL_MS = 4500L
+        private const val ROI_DIFF_THRESH = 2.2
         private const val SETTLE_POLL_MS = 500L
         private const val EXIT_PLANE_ANIM_WAIT_MS = 1500L
         private const val DEFAULT_PX_PER_DEG_RATIO = 0.00144
@@ -2467,8 +2571,132 @@ class NativeBotEngine(
 
         private const val SHARE_KEYWORDS = "保存至手机|和平营地|QQ空间|朋友圈|分享战绩"
         private val SPAWN_BANNER_RE = Regex("军事竞赛|距离.*开始|即将登机")
-        private val SCORE_SINGLE_RE = Regex("总积分\\s*[:：]?\\s*([+\\-—一－])\\s*(\\d+)")
-        private val SCORE_DELTA_RE = Regex("^([+\\-—一－])\\s*(\\d{1,3})$")
-        private val RANK_RE = Regex("(热血青铜|不屈白银|英勇黄金|坚韧铂金|不朽星钻|荣耀皇冠|超级王牌|无敌战神)\\s*([IVXⅠⅡⅢⅣⅤ1-5]*)")
+        private val SCORE_SINGLE_TOTAL_DELTA_RE = Regex("总积分\\s*[:：]?\\s*\\d{3,5}\\s*[(（]\\s*([+\\-–—−一－])\\s*(\\d{1,3})\\s*[)）]")
+        private val SCORE_SINGLE_DIRECT_RE = Regex("总积分\\s*[:：]?\\s*[(（]?\\s*([+\\-–—−一－])\\s*(\\d{1,3})\\s*[)）]?")
+        private val SCORE_DELTA_RE = Regex("^[(（]?\\s*([+\\-–—−一－])\\s*(\\d{1,3})\\s*[)）]?$")
+        private val SCORE_TOTAL_DELTA_RE = Regex("^\\d{3,5}\\s*[(（]\\s*([+\\-–—−一－])\\s*(\\d{1,3})\\s*[)）]$")
+        private val DECOY_SCORE_RE = Regex("排名分|淘汰分|击败分|表现分|活跃分|基础分|加分|生存分|支援分|物资分")
+        private val RANK_FULL_RE = Regex("(热血青铜|不屈白银|英勇黄金|坚韧铂金|不朽星钻|荣耀皇冠|超级王牌|卓越王牌|传奇王牌|绝世王牌|无敌战神)\\s*(\\d+星|[IVXⅠⅡⅢⅣⅤ1-5l|]{1,3})?")
+        private val RANK_SHORT_RE = Regex("(青铜|白银|黄金|铂金|星钻|皇冠|王牌|战神)\\s*(\\d+星|[IVXⅠⅡⅢⅣⅤ1-5l|]{1,3})")
+        private val RANK_SUFFIX_RE = Regex("^(\\d+星|[IVXⅠⅡⅢⅣⅤ1-5l|]{1,3})$")
+        private val VALID_ROMAN_TIERS = setOf("I", "II", "III", "IV", "V")
+        private val SHORT_TIER_NAMES = listOf("青铜", "白银", "黄金", "铂金", "星钻", "皇冠", "王牌", "战神")
+        private val SETTLE_LOG_RE = Regex("总积分|排名|淘汰|击败|分|青铜|白银|黄金|铂金|星钻|皇冠|王牌|战神|段位|^[+\\-–—−一－(（]?\\d")
+
+        internal fun parseMatchScore(results: List<OcrBox>, screenW: Int, screenH: Int): Int? {
+            if (results.isEmpty()) return null
+            for (box in results) {
+                SCORE_SINGLE_TOTAL_DELTA_RE.find(box.label)?.let { m ->
+                    val sign = if (m.groupValues[1] == "+") 1 else -1
+                    return sign * m.groupValues[2].toInt()
+                }
+                SCORE_SINGLE_DIRECT_RE.find(box.label)?.let { m ->
+                    val sign = if (m.groupValues[1] == "+") 1 else -1
+                    return sign * m.groupValues[2].toInt()
+                }
+            }
+            val anchor = NativeOcr.findMatch(results, "总积分") ?: return null
+            val decoys = results.filter { it !== anchor && DECOY_SCORE_RE.containsMatchIn(it.label) }
+            val maxDx = max(anchor.width * 1.4, screenW * 0.11)
+            var bestVal: Int? = null
+            var bestDist = Double.MAX_VALUE
+            for (box in results) {
+                if (box === anchor) continue
+                val m = SCORE_TOTAL_DELTA_RE.find(box.label) ?: SCORE_DELTA_RE.find(box.label) ?: continue
+                val dx = abs(box.cx - anchor.cx).toDouble()
+                val dy = (box.cy - anchor.cy).toDouble()
+                if (dx < maxDx && dy >= -screenH * 0.05 && dy < screenH * 0.16) {
+                    val anchorDist = dx + 0.5 * abs(dy)
+                    val closerToDecoy = decoys.any { d ->
+                        val dDist = abs(box.cx - d.cx) + 0.5 * abs(box.cy - d.cy)
+                        dDist < anchorDist
+                    }
+                    if (closerToDecoy) continue
+                    if (anchorDist < bestDist) {
+                        bestDist = anchorDist
+                        val sign = if (m.groupValues[1] == "+") 1 else -1
+                        bestVal = sign * m.groupValues[2].toInt()
+                    }
+                }
+            }
+            return bestVal
+        }
+
+        internal fun normalizeRankTierSuffix(raw: String): String {
+            val s = raw.trim().replace(" ", "")
+            if (s.isEmpty()) return ""
+            if (s.endsWith("星")) return s
+            val normalized = buildString(s.length) {
+                for (ch in s) {
+                    when (ch) {
+                        'Ⅰ', '1', 'l', 'L', '|' -> append('I')
+                        'Ⅱ', '2' -> append("II")
+                        'Ⅲ', '3' -> append("III")
+                        'Ⅳ', '4' -> append("IV")
+                        'Ⅴ', '5' -> append('V')
+                        else -> append(ch.uppercaseChar())
+                    }
+                }
+            }
+            return if (normalized in VALID_ROMAN_TIERS) normalized else ""
+        }
+
+        internal fun parseRankLevel(results: List<OcrBox>, screenW: Int, screenH: Int): String? {
+            if (results.isEmpty()) return null
+            for (box in results) {
+                val m = RANK_FULL_RE.find(box.label) ?: continue
+                val full = m.groupValues[1]
+                val tierShort = if (full.length >= 4) full.substring(2) else full
+                val inlineSuffix = normalizeRankTierSuffix(m.groupValues[2])
+                if (inlineSuffix.isNotEmpty() || full == "无敌战神") {
+                    return tierShort + inlineSuffix
+                }
+                val adjSuffix = findAdjacentRankSuffix(results, box, screenW, screenH)
+                return tierShort + adjSuffix
+            }
+            for (box in results) {
+                val m = RANK_SHORT_RE.find(box.label) ?: continue
+                val tier = m.groupValues[1]
+                val suffix = normalizeRankTierSuffix(m.groupValues[2])
+                if (suffix.isNotEmpty()) {
+                    return tier + suffix
+                }
+            }
+            for (box in results) {
+                val tier = SHORT_TIER_NAMES.firstOrNull { box.label.trim() == it } ?: continue
+                if (tier == "战神") return tier
+                val adjSuffix = findAdjacentRankSuffix(results, box, screenW, screenH)
+                if (adjSuffix.isNotEmpty()) {
+                    return tier + adjSuffix
+                }
+            }
+            return null
+        }
+
+        private fun findAdjacentRankSuffix(
+            results: List<OcrBox>,
+            anchor: OcrBox,
+            screenW: Int,
+            screenH: Int
+        ): String {
+            var bestSuffix = ""
+            var bestDist = Double.MAX_VALUE
+            for (other in results) {
+                if (other === anchor) continue
+                val m = RANK_SUFFIX_RE.find(other.label.trim()) ?: continue
+                val dx = abs(other.cx - anchor.cx).toDouble()
+                val dy = (other.cy - anchor.cy).toDouble()
+                if (dx < screenW * 0.14 && dy >= -screenH * 0.04 && dy < screenH * 0.10) {
+                    val norm = normalizeRankTierSuffix(m.groupValues[1])
+                    if (norm.isEmpty()) continue
+                    val d = dx + abs(dy)
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestSuffix = norm
+                    }
+                }
+            }
+            return bestSuffix
+        }
     }
 }

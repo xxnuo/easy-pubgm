@@ -296,4 +296,66 @@ class VisionAndPlannerTest {
         val t48 = FlightPlanner.calcGlideAirTime(48.0, erangel)
         assertEquals(16.0, t48 - t44, 1e-6) // 4.0 * (48 - 44)
     }
+
+    @Test
+    fun sampleRoiLumaAndMeanAbsDiff() {
+        val w = 160
+        val h = 80
+        val rgbaA = ByteArray(w * h * 4) { 60.toByte() }
+        val rgbaB = rgbaA.copyOf()
+        val roi = IntRect(10, 10, 80, 40)
+
+        val fbA = FrameBuffer(w, h, rgbaA)
+        val fbB = FrameBuffer(w, h, rgbaB)
+        val sigA = fbA.sampleRoiLuma(roi)
+        val sigB = fbB.sampleRoiLuma(roi)
+        assertEquals(128, sigA.size)
+        assertEquals(0.0, FrameBuffer.meanAbsDiff(sigA, sigB), 1e-9)
+
+        // Modify a visible patch inside the ROI
+        for (y in 12 until 38) {
+            for (x in 15 until 55) {
+                val off = (y * w + x) * 4
+                rgbaB[off] = 220.toByte()
+                rgbaB[off + 1] = 220.toByte()
+                rgbaB[off + 2] = 220.toByte()
+            }
+        }
+        val sigB2 = fbB.sampleRoiLuma(roi)
+        assertTrue(FrameBuffer.meanAbsDiff(sigA, sigB2) > 2.2)
+    }
+
+    @Test
+    fun parseMatchScoreAndRankLevel() {
+        val sw = 1280
+        val sh = 576
+        fun box(label: String, x: Int, y: Int, w: Int = 80, h: Int = 24) =
+            OcrBox(label, 0.99f, x, y, x + w, y + h)
+
+        // Single-line, total+delta, and Unicode minus
+        assertEquals(-25, NativeBotEngine.parseMatchScore(listOf(box("总积分 -25", 100, 100)), sw, sh))
+        assertEquals(-22, NativeBotEngine.parseMatchScore(listOf(box("总积分 2450 (-22)", 100, 100)), sw, sh))
+        assertEquals(-18, NativeBotEngine.parseMatchScore(listOf(box("总积分 −18", 100, 100)), sw, sh))
+        assertEquals(12, NativeBotEngine.parseMatchScore(listOf(box("总积分 +12", 100, 100)), sw, sh))
+
+        // Split-box with decoy 排名分 (-9) closer to decoy than 总积分 (-25)
+        val splitDecoy = listOf(
+            box("总积分", 180, 200, w = 80),
+            box("排名分", 320, 200, w = 80),
+            box("-9", 320, 232, w = 50),
+            box("-25", 180, 232, w = 50),
+        )
+        assertEquals(-25, NativeBotEngine.parseMatchScore(splitDecoy, sw, sh))
+
+        // Rank level formats
+        assertEquals("铂金II", NativeBotEngine.parseRankLevel(listOf(box("坚韧铂金 II", 500, 320)), sw, sh))
+        assertEquals("黄金IV", NativeBotEngine.parseRankLevel(listOf(box("英勇黄金lV", 500, 320)), sw, sh))
+        assertEquals(
+            "星钻III",
+            NativeBotEngine.parseRankLevel(listOf(box("不朽星钻", 500, 320, w = 90), box("Ⅲ", 595, 320, w = 30)), sw, sh)
+        )
+        assertEquals("铂金II", NativeBotEngine.parseRankLevel(listOf(box("铂金2", 500, 320)), sw, sh))
+        assertEquals("王牌3星", NativeBotEngine.parseRankLevel(listOf(box("超级王牌 3星", 500, 320)), sw, sh))
+        assertEquals("战神", NativeBotEngine.parseRankLevel(listOf(box("无敌战神", 500, 320)), sw, sh))
+    }
 }
