@@ -140,10 +140,16 @@ function vdDoHandshakeLocked() {
     var bodyBytes = allocJavaArray(java.lang.Byte.TYPE, Math.max(0, bodyLen));
     if (bodyLen > 0) VD.dis.readFully(bodyBytes, 0, bodyLen);
     var body = String(new java.lang.String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8));
+    if (status === 3) {
+        throw new Error('BRIDGE_STOP');
+    }
     if (status !== 0) {
         throw new Error('HELLO failed status=' + status + ' body=' + body);
     }
     var hello = JSON.parse(body);
+    if (hello && hello.stopRequested) {
+        throw new Error('BRIDGE_STOP');
+    }
     VD.displayId = hello.displayId;
     VD.width = hello.width || VD.width || 1600;
     VD.height = hello.height || VD.height || 720;
@@ -173,6 +179,9 @@ function vdEnsureConnectedLocked(connectTimeoutMs, readTimeoutMs) {
 function vdSendTextCmd(cmdStr) {
     for (var attempt = 0; attempt < 2; attempt++) {
         var needRetrySleep = false;
+        var bridgeStop = false;
+        var respStatus = -1;
+        var respBody = '';
         VD.sockLock.lock();
         try {
             vdEnsureConnectedLocked(4000, 15000);
@@ -180,18 +189,29 @@ function vdSendTextCmd(cmdStr) {
             VD.dos.writeInt(bytes.length);
             VD.dos.write(bytes);
             VD.dos.flush();
-            var status = VD.dis.readInt();
+            respStatus = VD.dis.readInt();
             var bodyLen = VD.dis.readInt();
             var bodyBytes = allocJavaArray(java.lang.Byte.TYPE, Math.max(0, bodyLen));
             if (bodyLen > 0) VD.dis.readFully(bodyBytes, 0, bodyLen);
-            var body = String(new java.lang.String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8));
-            return { status: status, body: body };
+            respBody = String(new java.lang.String(bodyBytes, java.nio.charset.StandardCharsets.UTF_8));
         } catch (e) {
             vdCloseSocketQuietly();
-            if (attempt === 1 || VD.exited || RUNTIME.exiting) throw e;
-            needRetrySleep = true;
+            if (String(e).indexOf('BRIDGE_STOP') !== -1) {
+                bridgeStop = true;
+            } else if (attempt === 1 || VD.exited || RUNTIME.exiting) {
+                throw e;
+            } else {
+                needRetrySleep = true;
+            }
         } finally {
             VD.sockLock.unlock();
+        }
+        if (bridgeStop || (respStatus === 3 && cmdStr !== 'BYE')) {
+            vdStopAndExit();
+            return { status: 3, body: 'STOP' };
+        }
+        if (respStatus !== -1) {
+            return { status: respStatus, body: respBody };
         }
         if (needRetrySleep) sleep(100);
     }
@@ -221,6 +241,11 @@ function vdStopAndExit() {
     RUNTIME.exiting = true;
     stopSprintThread();
     vdCloseSocketQuietly();
+    try {
+        if (typeof engines !== 'undefined' && typeof engines.myEngine === 'function') {
+            engines.myEngine().forceStop();
+        }
+    } catch (e) {}
     exit();
 }
 
@@ -290,6 +315,7 @@ function vdGrabFrame() {
             var status = VD.dis.readInt();
             var bodyLen = VD.dis.readInt();
             if (status === 3) {
+                if (bodyLen > 0) VD.dis.readFully(allocJavaArray(java.lang.Byte.TYPE, bodyLen), 0, bodyLen);
                 stopped = true;
             } else if (status === 2) {
                 if (bodyLen > 0) VD.dis.readFully(allocJavaArray(java.lang.Byte.TYPE, bodyLen), 0, bodyLen);
@@ -315,8 +341,13 @@ function vdGrabFrame() {
             }
         } catch (e) {
             vdCloseSocketQuietly();
-            if (VD.exited || RUNTIME.exiting) break;
-            retrySleep = 300;
+            if (String(e).indexOf('BRIDGE_STOP') !== -1) {
+                stopped = true;
+            } else if (VD.exited || RUNTIME.exiting) {
+                break;
+            } else {
+                retrySleep = 300;
+            }
         } finally {
             VD.sockLock.unlock();
         }
@@ -5439,6 +5470,7 @@ function main() {
                     break;
             }
         } catch (err) {
+            if (RUNTIME.exiting || VD.exited) break;
             log('[ERROR] state=' + state + ' err=' + err + '\n' + (err && err.stack ? err.stack : ''));
             stopSprintThread();
             sleep(1000);

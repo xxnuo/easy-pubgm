@@ -13,6 +13,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -40,6 +41,7 @@ class AutoJsBridgeServer(
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
     private val activeClients = AtomicInteger(0)
+    private val activeSockets = CopyOnWriteArraySet<Socket>()
 
     fun start() {
         if (running.getAndSet(true)) return
@@ -76,8 +78,16 @@ class AutoJsBridgeServer(
         }
     }
 
+    fun disconnectAllClients() {
+        for (s in activeSockets) {
+            runCatching { s.close() }
+        }
+        activeSockets.clear()
+    }
+
     fun stop() {
         running.set(false)
+        disconnectAllClients()
         runCatching { serverSocket?.close() }
         serverSocket = null
     }
@@ -92,6 +102,7 @@ class AutoJsBridgeServer(
 
     private fun serveClient(socket: Socket) {
         var didHello = false
+        activeSockets.add(socket)
         try {
             val dis = DataInputStream(BufferedInputStream(socket.getInputStream(), 16384))
             val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 65536))
@@ -119,6 +130,10 @@ class AutoJsBridgeServer(
 
                 when (op) {
                     "HELLO" -> {
+                        if (callbacks.isStopRequested()) {
+                            writeText(dos, STATUS_STOP, "STOP")
+                            break
+                        }
                         val info = callbacks.getDisplayInfo()
                         if (info == null) {
                             writeText(dos, STATUS_ERR, "NO_VIRTUAL_DISPLAY")
@@ -144,7 +159,10 @@ class AutoJsBridgeServer(
                     "STATE" -> {
                         callbacks.onScriptActivity()
                         when {
-                            callbacks.isStopRequested() -> writeText(dos, STATUS_STOP, "STOP")
+                            callbacks.isStopRequested() -> {
+                                writeText(dos, STATUS_STOP, "STOP")
+                                break
+                            }
                             callbacks.isPaused() -> writeText(dos, STATUS_PAUSED, "PAUSED")
                             else -> writeText(dos, STATUS_OK, "RUN")
                         }
@@ -154,7 +172,7 @@ class AutoJsBridgeServer(
                         callbacks.onScriptActivity()
                         if (callbacks.isStopRequested()) {
                             writeText(dos, STATUS_STOP, "STOP")
-                            continue
+                            break
                         }
                         if (callbacks.isPaused()) {
                             writeText(dos, STATUS_PAUSED, "PAUSED")
@@ -184,7 +202,7 @@ class AutoJsBridgeServer(
                         callbacks.onScriptActivity()
                         if (callbacks.isStopRequested()) {
                             writeText(dos, STATUS_STOP, "STOP")
-                            continue
+                            break
                         }
                         if (callbacks.isPaused()) {
                             writeText(dos, STATUS_PAUSED, "PAUSED")
@@ -207,7 +225,7 @@ class AutoJsBridgeServer(
                         callbacks.onScriptActivity()
                         if (callbacks.isStopRequested()) {
                             writeText(dos, STATUS_STOP, "STOP")
-                            continue
+                            break
                         }
                         if (callbacks.isPaused()) {
                             writeText(dos, STATUS_PAUSED, "PAUSED")
@@ -234,18 +252,30 @@ class AutoJsBridgeServer(
                     }
 
                     "STATUS" -> {
+                        if (callbacks.isStopRequested()) {
+                            writeText(dos, STATUS_STOP, "STOP")
+                            break
+                        }
                         callbacks.onScriptActivity()
                         callbacks.onScriptStatus(arg)
                         writeText(dos, STATUS_OK, "OK")
                     }
 
                     "LOG" -> {
+                        if (callbacks.isStopRequested()) {
+                            writeText(dos, STATUS_STOP, "STOP")
+                            break
+                        }
                         callbacks.onScriptActivity()
                         callbacks.onBridgeLog("[V2] $arg")
                         writeText(dos, STATUS_OK, "OK")
                     }
 
                     "WAKE_OCR" -> {
+                        if (callbacks.isStopRequested()) {
+                            writeText(dos, STATUS_STOP, "STOP")
+                            break
+                        }
                         callbacks.onScriptActivity()
                         callbacks.onWakeOcrRequested()
                         writeText(dos, STATUS_OK, "OK")
@@ -262,6 +292,7 @@ class AutoJsBridgeServer(
         } catch (_: Throwable) {
             // client closed or network error
         } finally {
+            activeSockets.remove(socket)
             runCatching { socket.close() }
             if (didHello && activeClients.decrementAndGet() <= 0) {
                 activeClients.set(0)

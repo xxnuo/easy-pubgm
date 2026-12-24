@@ -1030,6 +1030,7 @@ public class DisplayDaemonCore {
                     cmd.append("dumpsys deviceidle whitelist +").append(shQuote(pkg)).append(" >/dev/null 2>&1; ")
                             .append("cmd appops set ").append(shQuote(pkg)).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ")
                             .append("cmd appops set ").append(shQuote(pkg)).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ")
+                            .append("cmd appops set ").append(shQuote(pkg)).append(" WAKE_LOCK allow >/dev/null 2>&1; ")
                             .append("cmd appops set ").append(shQuote(pkg)).append(" 10008 allow >/dev/null 2>&1; ")
                             .append("cmd appops set ").append(shQuote(pkg)).append(" 10021 allow >/dev/null 2>&1; ")
                             .append("am set-inactive ").append(shQuote(pkg)).append(" false >/dev/null 2>&1; ")
@@ -1037,6 +1038,64 @@ public class DisplayDaemonCore {
                 }
                 cmd.append("echo OK");
                 String res = runSh(cmd.toString(), 12);
+                writeTextResp(dos, STATUS_OK, res);
+                return true;
+            }
+
+            case "UNFREEZE": {
+                if (p.length < 2) {
+                    writeTextResp(dos, STATUS_ERR, "USAGE: UNFREEZE pkg1 [pkg2 ...]");
+                    return true;
+                }
+                StringBuilder pkgs = new StringBuilder();
+                for (int i = 1; i < p.length; i++) {
+                    if (p[i].isEmpty()) continue;
+                    if (pkgs.length() > 0) pkgs.append(' ');
+                    pkgs.append(shQuote(p[i]));
+                }
+                String cmd = "thawed=0; " +
+                        "for pkg in " + pkgs + "; do " +
+                        "  for pid in $(pidof \"$pkg\" 2>/dev/null); do " +
+                        "    cg=$(sed -n 's/^0:://p' \"/proc/$pid/cgroup\" 2>/dev/null); " +
+                        "    uid=$(sed -n 's/^Uid:[[:space:]]*\\([0-9]*\\).*/\\1/p' \"/proc/$pid/status\" 2>/dev/null); " +
+                        "    case \"$cg\" in /frozen*) " +
+                        "      if [ -n \"$uid\" ] && [ -w \"/sys/fs/cgroup/uid_${uid}/cgroup.procs\" ]; then " +
+                        "        echo \"$pid\" > \"/sys/fs/cgroup/uid_${uid}/cgroup.procs\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "      elif [ -w /sys/fs/cgroup/unfrozen/cgroup.procs ]; then " +
+                        "        echo \"$pid\" > /sys/fs/cgroup/unfrozen/cgroup.procs 2>/dev/null && thawed=$((thawed+1)); " +
+                        "      elif [ -w /sys/fs/cgroup/cgroup.procs ]; then " +
+                        "        echo \"$pid\" > /sys/fs/cgroup/cgroup.procs 2>/dev/null && thawed=$((thawed+1)); " +
+                        "      fi ;; " +
+                        "    *) " +
+                        "      if [ -n \"$cg\" ] && [ -f \"/sys/fs/cgroup${cg}/cgroup.freeze\" ] && [ \"$(cat \"/sys/fs/cgroup${cg}/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
+                        "        echo 0 > \"/sys/fs/cgroup${cg}/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "      fi; " +
+                        "      if [ -n \"$uid\" ] && [ -f \"/sys/fs/cgroup/uid_${uid}/cgroup.freeze\" ] && [ \"$(cat \"/sys/fs/cgroup/uid_${uid}/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
+                        "        echo 0 > \"/sys/fs/cgroup/uid_${uid}/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "      fi; " +
+                        "      if [ -n \"$cg\" ]; then " +
+                        "        parent=\"/sys/fs/cgroup${cg%/*}\"; " +
+                        "        case \"$parent\" in /sys/fs/cgroup/uid_*) " +
+                        "          if [ -f \"$parent/cgroup.freeze\" ] && [ \"$(cat \"$parent/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
+                        "            echo 0 > \"$parent/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "          fi ;; " +
+                        "        esac; " +
+                        "      fi ;; " +
+                        "    esac; " +
+                        "    for froot in /sys/fs/cgroup/freezer /dev/freezer; do " +
+                        "      if [ -f \"$froot/frozen/cgroup.procs\" ] && grep -qx \"$pid\" \"$froot/frozen/cgroup.procs\" 2>/dev/null; then " +
+                        "        if [ -w \"$froot/unfrozen/cgroup.procs\" ]; then " +
+                        "          echo \"$pid\" > \"$froot/unfrozen/cgroup.procs\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "        elif [ -w \"$froot/cgroup.procs\" ]; then " +
+                        "          echo \"$pid\" > \"$froot/cgroup.procs\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "        fi; " +
+                        "      fi; " +
+                        "    done; " +
+                        "    st=$(sed -n 's/^State:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p' \"/proc/$pid/status\" 2>/dev/null); " +
+                        "    case \"$st\" in T*) kill -CONT \"$pid\" 2>/dev/null && thawed=$((thawed+1)) ;; esac; " +
+                        "  done; " +
+                        "done; echo \"OK thawed=$thawed\"";
+                String res = runSh(cmd, 8);
                 writeTextResp(dos, STATUS_OK, res);
                 return true;
             }

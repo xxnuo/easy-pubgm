@@ -155,7 +155,6 @@ class VirtualDisplayService : Service() {
             override fun isStopRequested(): Boolean = stopRequested.get()
 
             override fun onScriptConnected(scriptPath: String) {
-                stopRequested.set(false)
                 lastScriptActivityAt = System.currentTimeMillis()
                 scriptDisconnectedSince = 0L
                 appendLog("脚本已连接桥接: $scriptPath")
@@ -170,6 +169,7 @@ class VirtualDisplayService : Service() {
             }
 
             override fun onScriptStatus(text: String) {
+                if (stopRequested.get()) return
                 lastScriptActivityAt = System.currentTimeMillis()
                 val trimmed = text.trim()
                 val m = STATUS_REGEX.find(trimmed)
@@ -222,7 +222,8 @@ class VirtualDisplayService : Service() {
                 _state.update {
                     it.copy(
                         scriptConnected = false,
-                        scriptPaused = false
+                        scriptPaused = false,
+                        scriptStatusText = if (stopRequested.get()) "脚本已停止" else it.scriptStatusText
                     )
                 }
                 updateNotification()
@@ -423,6 +424,44 @@ class VirtualDisplayService : Service() {
         appendLog("已请求停止脚本")
         _state.update { it.copy(scriptPaused = false, scriptStatusText = "正在停止...") }
         updateNotification()
+        val client = activeBackend?.result?.client
+        serviceScope.launch(Dispatchers.IO) {
+            if (client != null) {
+                runCatching {
+                    val ur = client.unfreezePackages(listOf(AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG))
+                    if (THAWED_REGEX.find(ur.body)?.groupValues?.get(1)?.toIntOrNull()?.let { it > 0 } == true) {
+                        appendLog("停止脚本前已解冻阻塞进程: ${ur.body.trim()}")
+                    }
+                }
+            }
+            for (i in 0 until 15) {
+                if (!_state.value.scriptConnected) break
+                delay(150L)
+            }
+            if (_state.value.scriptConnected) {
+                appendLog("脚本未在 2.25s 内响应停止，强制重启 RapidOCR 并断开桥接")
+                if (client != null) {
+                    runCatching { client.forceStop(AppConfig.RAPIDOCR_PKG) }
+                }
+                bridgeServer?.disconnectAllClients()
+                _state.update {
+                    it.copy(
+                        scriptConnected = false,
+                        scriptPaused = false,
+                        scriptStatusText = "脚本已停止"
+                    )
+                }
+                updateNotification()
+            } else if (_state.value.scriptStatusText == "正在停止...") {
+                _state.update {
+                    it.copy(
+                        scriptPaused = false,
+                        scriptStatusText = "脚本已停止"
+                    )
+                }
+                updateNotification()
+            }
+        }
     }
 
     fun togglePause() {
@@ -551,7 +590,7 @@ class VirtualDisplayService : Service() {
         watchdogJob = serviceScope.launch(Dispatchers.IO) {
             var pingFailCount = 0
             while (isActive) {
-                delay(25_000L)
+                delay(10_000L)
                 if (stopRequested.get()) continue
                 val backend = activeBackend ?: continue
                 val client = backend.result.client
@@ -574,6 +613,18 @@ class VirtualDisplayService : Service() {
                 }
                 pingFailCount = 0
 
+                val thawResp = runCatching {
+                    client.unfreezePackages(
+                        listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                    )
+                }.getOrNull()
+                if (thawResp != null) {
+                    val thawedCount = THAWED_REGEX.find(thawResp.body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    if (thawedCount > 0) {
+                        appendLog("看门狗: 解冻被系统冻结进程 (${thawResp.body.trim()})")
+                    }
+                }
+
                 if (!client.isPackageAlive(AppConfig.PUBGM_PKG)) {
                     appendLog("看门狗: 检测到和平精英进程退出，正在重新拉起")
                     runCatching {
@@ -594,12 +645,16 @@ class VirtualDisplayService : Service() {
                     val disconnectedTooLong = !ui.scriptConnected &&
                         scriptDisconnectedSince > 0L && (now - scriptDisconnectedSince) > 30_000L
                     val hungTooLong = ui.scriptConnected &&
-                        lastScriptActivityAt > 0L && (now - lastScriptActivityAt) > 90_000L
+                        lastScriptActivityAt > 0L && (now - lastScriptActivityAt) > 60_000L
                     if (disconnectedTooLong || hungTooLong) {
                         appendLog(
                             if (disconnectedTooLong) "看门狗: 脚本断开超 30s，尝试重拉脚本"
-                            else "看门狗: 脚本超 90s 无心跳，尝试重拉脚本"
+                            else "看门狗: 脚本超 60s 无心跳，重启 RapidOCR 并重拉脚本"
                         )
+                        if (hungTooLong) {
+                            runCatching { client.forceStop(AppConfig.RAPIDOCR_PKG) }
+                            bridgeServer?.disconnectAllClients()
+                        }
                         scriptDisconnectedSince = now
                         lastScriptActivityAt = now
                         withContext(Dispatchers.Main.immediate) {
@@ -769,6 +824,7 @@ class VirtualDisplayService : Service() {
         const val ACTION_STOP_ALL = "com.easypubgm.autoeasypubgm.STOP_ALL"
 
         private val STATUS_REGEX = Regex("^\\[([^\\]]*)\\]\\[([^\\]]*)\\]\\s*(.*)$")
+        private val THAWED_REGEX = Regex("thawed=(\\d+)")
 
         private val _state = MutableStateFlow(SessionUiState())
         val state: StateFlow<SessionUiState> = _state.asStateFlow()

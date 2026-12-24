@@ -136,6 +136,9 @@ class DaemonClient(
     fun whitelistPackages(pkgs: List<String>): DaemonResp =
         sendText("WHITELIST ${pkgs.joinToString(" ")}")
 
+    fun unfreezePackages(pkgs: List<String>): DaemonResp =
+        sendText("UNFREEZE ${pkgs.joinToString(" ")}")
+
     fun wakeOcr(autojsPkg: String, rapidPkg: String, services: List<String>): DaemonResp {
         val svcArg = if (services.isNotEmpty()) " ${services.joinToString(",")}" else ""
         return sendText("WAKE_OCR $autojsPkg $rapidPkg$svcArg")
