@@ -2,6 +2,7 @@ package com.easypubgm.autoeasypubgm.daemon;
 
 import android.app.AppOpsManager;
 import android.content.AttributionSource;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.PixelFormat;
@@ -160,6 +161,10 @@ public class DisplayDaemonCore {
     private static boolean sAmChecked = false;
     private static Object sActivityManager;
     private static Method sAmForceStop;
+    private static boolean sAtmChecked = false;
+    private static Object sActivityTaskManager;
+    private static Method sAtmGetRootTasksOnDisplay;
+    private static Method sAtmGetAllRootTasks;
     private static boolean sUsageChecked = false;
     private static Object sUsageStatsManager;
     private static Method sUsageSetInactive;
@@ -1014,6 +1019,101 @@ public class DisplayDaemonCore {
         } catch (Throwable t) {
             logErr("removePowerSaveWhitelistApp(" + pkg + ") failed: " + t.getMessage());
             return false;
+        }
+    }
+
+    private static java.lang.reflect.Field findFieldInHierarchy(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static int hasActivityOnDisplayNative(String pkg, int targetDisplayId) {
+        if (pkg == null || pkg.isEmpty() || targetDisplayId < 0) return -1;
+        Object svc;
+        Method mOnDisp;
+        Method mAll;
+        synchronized (sBinderLock) {
+            if (!sAtmChecked) {
+                sAtmChecked = true;
+                try {
+                    IBinder b = getServiceBinder("activity_task");
+                    if (b != null) {
+                        Class<?> stub = Class.forName("android.app.IActivityTaskManager$Stub");
+                        sActivityTaskManager = stub.getMethod("asInterface", IBinder.class).invoke(null, b);
+                        if (sActivityTaskManager != null) {
+                            try {
+                                sAtmGetRootTasksOnDisplay = sActivityTaskManager.getClass()
+                                        .getMethod("getAllRootTaskInfosOnDisplay", int.class);
+                            } catch (NoSuchMethodException ignored) {}
+                            try {
+                                sAtmGetAllRootTasks = sActivityTaskManager.getClass()
+                                        .getMethod("getAllRootTaskInfos");
+                            } catch (NoSuchMethodException ignored) {}
+                        }
+                    }
+                } catch (Throwable t) {
+                    logErr("IActivityTaskManager init failed: " + t.getMessage());
+                }
+            }
+            svc = sActivityTaskManager;
+            mOnDisp = sAtmGetRootTasksOnDisplay;
+            mAll = sAtmGetAllRootTasks;
+        }
+        if (svc == null || (mOnDisp == null && mAll == null)) return -1;
+        try {
+            Object listObj;
+            boolean needDisplayFilter;
+            if (mOnDisp != null) {
+                listObj = mOnDisp.invoke(svc, targetDisplayId);
+                needDisplayFilter = false;
+            } else {
+                listObj = mAll.invoke(svc);
+                needDisplayFilter = true;
+            }
+            if (!(listObj instanceof List<?>)) return -1;
+            String[] compFields = new String[]{"topActivity", "baseActivity", "origActivity", "realActivity"};
+            for (Object info : (List<?>) listObj) {
+                if (info == null) continue;
+                Class<?> ic = info.getClass();
+                if (needDisplayFilter) {
+                    java.lang.reflect.Field fDisp = findFieldInHierarchy(ic, "displayId");
+                    if (fDisp == null) continue;
+                    Object dVal = fDisp.get(info);
+                    if (!(dVal instanceof Integer) || ((Integer) dVal) != targetDisplayId) continue;
+                }
+                for (String fname : compFields) {
+                    java.lang.reflect.Field f = findFieldInHierarchy(ic, fname);
+                    if (f == null) continue;
+                    Object v = f.get(info);
+                    if (v instanceof ComponentName && pkg.equals(((ComponentName) v).getPackageName())) {
+                        return 1;
+                    }
+                }
+                java.lang.reflect.Field fNames = findFieldInHierarchy(ic, "childTaskNames");
+                if (fNames != null) {
+                    Object v = fNames.get(info);
+                    if (v instanceof String[]) {
+                        for (String taskName : (String[]) v) {
+                            if (taskName != null && (pkg.equals(taskName) || taskName.startsWith(pkg + "/"))) {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        } catch (Throwable t) {
+            logErr("hasActivityOnDisplayNative(" + pkg + "," + targetDisplayId + ") failed: " + t.getMessage());
+            return -1;
         }
     }
 
@@ -2014,6 +2114,25 @@ public class DisplayDaemonCore {
                         sb.append(' ').append(pid);
                     }
                     writeTextResp(dos, STATUS_OK, sb.toString());
+                }
+                return true;
+            }
+
+            case "DISPLAY_HAS_PKG": {
+                if (p.length < 2) {
+                    writeTextResp(dos, STATUS_ERR, "USAGE: DISPLAY_HAS_PKG pkg");
+                    return true;
+                }
+                int n = hasActivityOnDisplayNative(p[1], displayId);
+                if (n >= 0) {
+                    writeTextResp(dos, STATUS_OK, n + " native=1");
+                } else {
+                    String res = runSh(
+                            "dumpsys activity activities | awk '/Display #" + displayId + " /,/^ *Display #/' | grep -q " +
+                                    shQuote(p[1]) + " && echo '1 native=0' || echo '0 native=0'",
+                            6
+                    ).trim();
+                    writeTextResp(dos, STATUS_OK, res.startsWith("1") ? res : "0 native=0");
                 }
                 return true;
             }

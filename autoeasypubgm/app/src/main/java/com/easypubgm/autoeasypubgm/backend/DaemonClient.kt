@@ -129,6 +129,17 @@ class DaemonClient(
         return r.status == STATUS_OK && r.body.trim().startsWith("1")
     }
 
+    fun isPackageOnDisplay(pkg: String): Boolean? {
+        val r = runCatching { sendText("DISPLAY_HAS_PKG $pkg") }.getOrNull() ?: return null
+        if (r.status != STATUS_OK) return null
+        val body = r.body.trim()
+        return when {
+            body.startsWith("1") -> true
+            body.startsWith("0") -> false
+            else -> null
+        }
+    }
+
     fun setMuted(pkg: String, muted: Boolean): DaemonResp =
         sendText("MUTE $pkg ${if (muted) 1 else 0}")
 

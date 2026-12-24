@@ -135,6 +135,7 @@ class VirtualDisplayService : Service() {
     @Volatile private var lastWhitelistRefreshAt: Long = 0L
     @Volatile private var lastThrottleRefreshAt: Long = 0L
     @Volatile private var lastWakeLockRenewAt: Long = 0L
+    @Volatile private var lastGameLaunchAt: Long = 0L
     @Volatile private var gameThrottleApplied: Boolean = false
     private val logBuffer = ArrayDeque<String>(80)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -359,6 +360,13 @@ class VirtualDisplayService : Service() {
                 ensurePreviewLoop()
                 ensureWatchdogLoop()
 
+                val hadExisting = withContext(Dispatchers.IO) { r.client.isPackageAlive(AppConfig.PUBGM_PKG) }
+                if (hadExisting) {
+                    appendLog("检测到和平精英已有旧实例（可能在主屏或残留进程），先清理后再拉起副屏")
+                    withContext(Dispatchers.IO) { runCatching { r.client.forceStop(AppConfig.PUBGM_PKG) } }
+                    delay(350)
+                }
+                lastGameLaunchAt = System.currentTimeMillis()
                 val launchRes = withContext(Dispatchers.IO) {
                     r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
                 }
@@ -507,6 +515,14 @@ class VirtualDisplayService : Service() {
         val backend = activeBackend ?: return
         val r = backend.result
         serviceScope.launch(Dispatchers.IO) {
+            val onDisplay = r.client.isPackageOnDisplay(AppConfig.PUBGM_PKG)
+            val alive = r.client.isPackageAlive(AppConfig.PUBGM_PKG)
+            if (onDisplay == false && alive) {
+                appendLog("检测到和平精英无副屏窗口，先重置旧进程再拉起")
+                runCatching { r.client.forceStop(AppConfig.PUBGM_PKG) }
+                delay(350)
+            }
+            lastGameLaunchAt = System.currentTimeMillis()
             val resp = r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
             appendLog("拉回游戏: ${resp.body.trim().replace("\n", " ")}")
             delay(1500)
@@ -699,13 +715,23 @@ class VirtualDisplayService : Service() {
                     }
                 }
 
-                if (!client.isPackageAlive(AppConfig.PUBGM_PKG)) {
-                    appendLog("看门狗: 检测到和平精英进程退出，正在重新拉起")
+                val alive = client.isPackageAlive(AppConfig.PUBGM_PKG)
+                val onDisplay = if (alive) client.isPackageOnDisplay(AppConfig.PUBGM_PKG) else false
+                if ((!alive || onDisplay == false) && (now - lastGameLaunchAt >= 15_000L)) {
+                    appendLog(
+                        if (alive) "看门狗: 检测到和平精英无副屏窗口（可能崩溃或滞留主屏），正在重置并重拉"
+                        else "看门狗: 检测到和平精英进程退出，正在重新拉起"
+                    )
+                    if (alive) {
+                        runCatching { client.forceStop(AppConfig.PUBGM_PKG) }
+                        delay(350)
+                    }
                     runCatching { client.whitelistPackages(managedPkgs) }
                     if (settings.muteGameAudio) {
                         config.setAudioMutedDirty(true)
                         runCatching { client.setMuted(AppConfig.PUBGM_PKG, true) }
                     }
+                    lastGameLaunchAt = System.currentTimeMillis()
                     runCatching { client.launchComponent(AppConfig.PUBGM_COMPONENT) }
                         .onFailure { appendLog("看门狗: 重拉游戏失败: ${it.message}") }
                 }
