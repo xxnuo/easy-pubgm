@@ -75,36 +75,6 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="脚本触控后端"
-            android:textColor="@color/text_primary"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <RadioGroup
-            android:id="@+id/rgTouch"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp">
-
-            <RadioButton
-                android:id="@+id/rbTouchA11y"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="无障碍跨屏手势（推荐，与原 V2 一致）"
-                android:textSize="13sp" />
-
-            <RadioButton
-                android:id="@+id/rbTouchInject"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="系统注入（免开启 AutoJS6 无障碍）"
-                android:textSize="13sp" />
-        </RadioGroup>
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
             android:text="虚拟副屏分辨率（20:9）"
             android:textColor="@color/text_primary"
             android:textSize="13sp"
@@ -166,32 +136,36 @@
             android:id="@+id/swAutoStartScript"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="开屏启动游戏后自动拉起脚本"
+            android:text="自动启动原生托管"
             android:textSize="13sp" />
 
         <com.google.android.material.switchmaterial.SwitchMaterial
             android:id="@+id/swAutoPauseTouch"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="预览手操时自动暂停脚本（防抢触控）"
+            android:text="预览手操时自动暂停托管（防抢触控）"
+            android:textSize="13sp" />
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swSpawnEmote"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="出生岛自动跳舞（打歌舞）"
+            android:textSize="13sp" />
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/swAutoLobbySetup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="自动切换最低帧率与海岛四人单排"
             android:textSize="13sp" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="脚本路径（自动适配直跑与后台副屏）"
-            android:textColor="@color/text_primary"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <EditText
-            android:id="@+id/etScriptPath"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:inputType="textNoSuggestions"
-            android:textColor="@color/text_primary"
+            android:text="无需 AutoJS6 · 内置离线 PP-OCRv6"
+            android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
     </LinearLayout>

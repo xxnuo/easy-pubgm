@@ -10,17 +10,18 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.IBinder
 import android.os.PowerManager
+import android.view.MotionEvent
 import androidx.core.app.NotificationCompat
 import com.easypubgm.autoeasypubgm.AppConfig
+import com.easypubgm.autoeasypubgm.PrivilegeMode
 import com.easypubgm.autoeasypubgm.R
-import com.easypubgm.autoeasypubgm.TouchBackend
 import com.easypubgm.autoeasypubgm.backend.ActiveBackend
-import com.easypubgm.autoeasypubgm.backend.AutoJsLauncher
 import com.easypubgm.autoeasypubgm.backend.DaemonClient
 import com.easypubgm.autoeasypubgm.backend.PreviewFrame
 import com.easypubgm.autoeasypubgm.backend.PrivilegeHelper
-import com.easypubgm.autoeasypubgm.bridge.AutoJsBridgeServer
-import com.easypubgm.autoeasypubgm.bridge.BridgeCallbacks
+import com.easypubgm.autoeasypubgm.engine.CalibrationStore
+import com.easypubgm.autoeasypubgm.engine.NativeBotEngine
+import com.easypubgm.autoeasypubgm.engine.NativeOcr
 import com.easypubgm.autoeasypubgm.ui.FullscreenViewerActivity
 import com.easypubgm.autoeasypubgm.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -107,7 +108,7 @@ data class SessionUiState(
     val tier: String = "",
     val actualFlagsHex: String = "",
     val gameMuted: Boolean = false,
-    val scriptConnected: Boolean = false,
+    val botRunning: Boolean = false,
     val scriptPaused: Boolean = false,
     val scriptStatusText: String = "",
     val lostScore: String = "",
@@ -119,16 +120,18 @@ data class SessionUiState(
 class VirtualDisplayService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var config: AppConfig
+    private lateinit var ocr: NativeOcr
+    private lateinit var calibStore: CalibrationStore
+    private lateinit var botEngine: NativeBotEngine
+
     private var activeBackend: ActiveBackend? = null
-    private var bridgeServer: AutoJsBridgeServer? = null
     private var previewJob: Job? = null
     private var watchdogJob: Job? = null
     private val previewWake = Channel<Unit>(Channel.CONFLATED)
     private var lastLoggedStatus: String = ""
     private var wakeLock: PowerManager.WakeLock? = null
-    private val stopRequested = AtomicBoolean(false)
-    @Volatile private var lastScriptActivityAt: Long = 0L
-    @Volatile private var scriptDisconnectedSince: Long = 0L
+    private val userStoppedBot = AtomicBoolean(false)
+    private val serviceStopping = AtomicBoolean(false)
     @Volatile private var lastWhitelistRefreshAt: Long = 0L
     @Volatile private var lastWakeLockRenewAt: Long = 0L
     private val logBuffer = ArrayDeque<String>(80)
@@ -140,37 +143,26 @@ class VirtualDisplayService : Service() {
         config = AppConfig(this)
         ensureChannel()
 
-        bridgeServer = AutoJsBridgeServer(object : BridgeCallbacks {
-            override fun getDaemonClient(): DaemonClient? = activeBackend?.result?.client
-
-            override fun getDisplayInfo(): Triple<Int, Int, Int>? {
-                val r = activeBackend?.result ?: return null
-                return Triple(r.displayId, r.width, r.height)
-            }
-
-            override fun getTouchBackend(): TouchBackend = config.load().touchBackend
-
-            override fun isPaused(): Boolean = _state.value.scriptPaused
-
-            override fun isStopRequested(): Boolean = stopRequested.get()
-
-            override fun onScriptConnected(scriptPath: String) {
-                lastScriptActivityAt = System.currentTimeMillis()
-                scriptDisconnectedSince = 0L
-                appendLog("脚本已连接桥接: $scriptPath")
-                _state.update {
-                    it.copy(
-                        scriptConnected = true,
-                        scriptPaused = false,
-                        scriptStatusText = "初始化中..."
+        ocr = NativeOcr(this, numThreads = 2)
+        calibStore = CalibrationStore(this)
+        botEngine = NativeBotEngine(this, ocr, calibStore, object : NativeBotEngine.BotCallbacks {
+            override fun onStateChanged(running: Boolean, paused: Boolean) {
+                _state.update { prev ->
+                    prev.copy(
+                        botRunning = running,
+                        scriptPaused = paused,
+                        scriptStatusText = when {
+                            !running && userStoppedBot.get() -> "托管已停止"
+                            running && (prev.scriptStatusText.isBlank() || prev.scriptStatusText == "托管已停止") -> "初始化中..."
+                            else -> prev.scriptStatusText
+                        }
                     )
                 }
                 updateNotification()
             }
 
-            override fun onScriptStatus(text: String) {
-                if (stopRequested.get()) return
-                lastScriptActivityAt = System.currentTimeMillis()
+            override fun onStatus(text: String) {
+                if (userStoppedBot.get() || serviceStopping.get()) return
                 val trimmed = text.trim()
                 val m = STATUS_REGEX.find(trimmed)
                 val newStatus = if (m != null) m.groupValues[3] else trimmed
@@ -184,14 +176,14 @@ class VirtualDisplayService : Service() {
                 _state.update { prev ->
                     if (m != null) {
                         prev.copy(
-                            scriptConnected = true,
+                            botRunning = botEngine.isRunning(),
                             lostScore = m.groupValues[1],
                             currentLevel = m.groupValues[2],
                             scriptStatusText = m.groupValues[3]
                         )
                     } else {
                         prev.copy(
-                            scriptConnected = true,
+                            botRunning = botEngine.isRunning(),
                             scriptStatusText = trimmed
                         )
                     }
@@ -199,42 +191,20 @@ class VirtualDisplayService : Service() {
                 updateNotification()
             }
 
-            override fun onScriptActivity() {
-                lastScriptActivityAt = System.currentTimeMillis()
-            }
-
-            override fun onWakeOcrRequested() {
-                val client = activeBackend?.result?.client ?: return
-                serviceScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        val svcs = AutoJsLauncher.queryRapidOcrServices(this@VirtualDisplayService)
-                        client.wakeOcr(AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, svcs)
-                        appendLog("已响应脚本 WAKE_OCR 请求 (svcs=${svcs.size})")
-                    }.onFailure { e ->
-                        appendLog("响应 WAKE_OCR 失败: ${e.message}")
-                    }
-                }
-            }
-
-            override fun onScriptDisconnected() {
-                scriptDisconnectedSince = System.currentTimeMillis()
-                appendLog("脚本已断开桥接")
-                _state.update {
-                    it.copy(
-                        scriptConnected = false,
-                        scriptPaused = false,
-                        scriptStatusText = if (stopRequested.get()) "脚本已停止" else it.scriptStatusText
+            override fun onScoreUpdated(totalLostScore: Int, currentLevel: String) {
+                _state.update { prev ->
+                    prev.copy(
+                        lostScore = totalLostScore.toString(),
+                        currentLevel = currentLevel.ifBlank { "-" }
                     )
                 }
                 updateNotification()
             }
 
-            override fun onBridgeLog(msg: String) {
+            override fun onLog(msg: String) {
                 appendLog(msg)
             }
-        }).also {
-            runCatching { it.start() }.onFailure { e -> appendLog("桥接启动失败: ${e.message}") }
-        }
+        })
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -242,8 +212,8 @@ class VirtualDisplayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotification())
         when (intent?.action) {
-            ACTION_START_ALL -> startSession(autoLaunchScript = true)
-            ACTION_START_VD_ONLY -> startSession(autoLaunchScript = false)
+            ACTION_START_ALL -> startSession(autoLaunchBot = true)
+            ACTION_START_VD_ONLY -> startSession(autoLaunchBot = false)
             ACTION_START_SCRIPT -> launchScriptOnly()
             ACTION_STOP_SCRIPT -> stopScriptOnly()
             ACTION_TOGGLE_PAUSE -> togglePause()
@@ -257,44 +227,49 @@ class VirtualDisplayService : Service() {
 
     override fun onDestroy() {
         instance = null
+        serviceStopping.set(true)
+        userStoppedBot.set(true)
         previewJob?.cancel()
         watchdogJob?.cancel()
         releaseWakeLock()
-        bridgeServer?.stop()
         val backend = activeBackend
         activeBackend = null
-        if (backend != null) {
-            val dirty = config.isAudioMutedDirty()
-            val mode = config.load().privilegeMode
-            Thread({
+        val dirty = config.isAudioMutedDirty()
+        val mode = config.load().privilegeMode
+        Thread({
+            if (::botEngine.isInitialized) {
+                runCatching { botEngine.stop() }
+            }
+            if (backend != null) {
                 runCatching { backend.stop() }
                 if (dirty) {
                     if (PrivilegeHelper.restoreGameAudioRootBlocking(AppConfig.PUBGM_PKG)) {
                         config.setAudioMutedDirty(false)
-                    } else if (mode != com.easypubgm.autoeasypubgm.PrivilegeMode.ROOT) {
+                    } else if (mode != PrivilegeMode.ROOT) {
                         // Shizuku linkToDeath / stopAndDestroy already handles cleanup
                         config.setAudioMutedDirty(false)
                     }
                 }
-            }, "ae-cleanup").start()
-        }
+            }
+        }, "ae-cleanup").start()
         PreviewHub.clear()
         _state.value = SessionUiState(logs = logBuffer.toList())
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun startSession(autoLaunchScript: Boolean) {
+    private fun startSession(autoLaunchBot: Boolean) {
         if (_state.value.busy) return
         if (_state.value.vdRunning) {
-            if (autoLaunchScript && !_state.value.scriptConnected) {
+            if (autoLaunchBot && !_state.value.botRunning) {
                 launchScriptOnly()
             }
             return
         }
         val settings = config.load()
         _state.update { it.copy(busy = true, errorText = "") }
-        stopRequested.set(false)
+        userStoppedBot.set(false)
+        serviceStopping.set(false)
 
         serviceScope.launch {
             try {
@@ -315,8 +290,8 @@ class VirtualDisplayService : Service() {
                     appendLog("降级记录: ${r.tierError}")
                 }
 
-                // Exempt self, AutoJS6, RapidOCR, and PUBGM from HyperOS SmartPower / freezer
-                val managedPkgs = listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                // Exempt self and PUBGM from HyperOS SmartPower / freezer
+                val managedPkgs = listOf(packageName, AppConfig.PUBGM_PKG)
                 val managedUids = managedPkgs.mapNotNull { pkg ->
                     runCatching { packageManager.getApplicationInfo(pkg, 0).uid }.getOrNull()
                 }.distinct()
@@ -327,13 +302,11 @@ class VirtualDisplayService : Service() {
                         runCatching { r.client.watchFreezeUids(managedUids) }
                     }
                 }
-                appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR/PUBGM)")
+                appendLog("已豁免后台冻结 (self/PUBGM)")
                 if (managedUids.isNotEmpty()) {
                     appendLog("已启用内核防冻结守护 (${managedUids.size} UIDs, 0.8s)")
                 }
                 lastWhitelistRefreshAt = System.currentTimeMillis()
-                lastScriptActivityAt = System.currentTimeMillis()
-                scriptDisconnectedSince = 0L
                 acquireWakeLock()
 
                 val muted = if (settings.muteGameAudio) {
@@ -369,28 +342,32 @@ class VirtualDisplayService : Service() {
                 ensurePreviewLoop()
                 ensureWatchdogLoop()
 
-                // Start AutoJS6 before launching PUBGM so HyperOS AurogonImmobulusMode does not freeze PUBGM mid-splash
-                if (autoLaunchScript && settings.autoStartScript) {
-                    withContext(Dispatchers.IO) {
-                        runCatching {
-                            AutoJsLauncher.prepareAndLaunch(
-                                context = this@VirtualDisplayService,
-                                daemon = r.client,
-                                targetScriptPath = settings.targetScriptPath,
-                                onLog = { appendLog(it) }
-                            )
-                        }.onFailure { e ->
-                            appendLog("脚本启动失败: ${e.message}")
-                            _state.update { it.copy(errorText = e.message ?: "脚本启动失败") }
-                        }
-                    }
-                    delay(800)
-                }
-
                 val launchRes = withContext(Dispatchers.IO) {
                     r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
                 }
                 appendLog("拉起和平精英 (display=${r.displayId}): ${launchRes.body.trim().replace("\n", " ")}")
+                serviceScope.launch(Dispatchers.IO) {
+                    delay(1500)
+                    if (!serviceStopping.get() && activeBackend === backend) {
+                        clearGameBoosterIfBgQuietly(r.client)
+                    }
+                }
+
+                if (autoLaunchBot && settings.autoStartBot) {
+                    delay(1200)
+                    if (!userStoppedBot.get() && !serviceStopping.get() && activeBackend === backend) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                lastLoggedStatus = ""
+                                botEngine.start(r.client, r.width, r.height) { config.load() }
+                                appendLog("原生托管已启动 (${r.width}x${r.height})")
+                            }.onFailure { e ->
+                                appendLog("原生托管启动失败: ${e.message}")
+                                _state.update { it.copy(errorText = e.message ?: "原生托管启动失败") }
+                            }
+                        }
+                    }
+                }
             } catch (e: Throwable) {
                 appendLog("启动失败: ${e.message}")
                 _state.update { it.copy(busy = false, errorText = e.message ?: "启动失败") }
@@ -400,87 +377,71 @@ class VirtualDisplayService : Service() {
     }
 
     private fun launchScriptOnly() {
-        val client = activeBackend?.result?.client ?: run {
+        val r = activeBackend?.result ?: run {
             appendLog("请先启动虚拟屏")
             return
         }
-        val settings = config.load()
-        stopRequested.set(false)
-        lastScriptActivityAt = System.currentTimeMillis()
-        scriptDisconnectedSince = 0L
+        userStoppedBot.set(false)
         _state.update { it.copy(scriptPaused = false, errorText = "") }
         serviceScope.launch(Dispatchers.IO) {
             try {
                 runCatching {
-                    client.unfreezePackages(
-                        listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                    r.client.unfreezePackages(listOf(packageName, AppConfig.PUBGM_PKG))
+                }
+                if (botEngine.isRunning()) {
+                    botEngine.stop()
+                }
+                lastLoggedStatus = ""
+                botEngine.start(r.client, r.width, r.height) { config.load() }
+                appendLog("原生托管已启动 (${r.width}x${r.height})")
+                _state.update { prev ->
+                    prev.copy(
+                        botRunning = botEngine.isRunning(),
+                        scriptPaused = botEngine.isPaused(),
+                        scriptStatusText = if (
+                            prev.scriptStatusText.isBlank() ||
+                            prev.scriptStatusText == "托管已停止" ||
+                            prev.scriptStatusText == "正在停止..."
+                        ) "初始化中..." else prev.scriptStatusText
                     )
                 }
-                AutoJsLauncher.prepareAndLaunch(
-                    context = this@VirtualDisplayService,
-                    daemon = client,
-                    targetScriptPath = settings.targetScriptPath,
-                    onLog = { appendLog(it) }
-                )
-                delay(600)
-                runCatching { client.launchComponent(AppConfig.PUBGM_COMPONENT) }
+                updateNotification()
             } catch (e: Throwable) {
-                appendLog("脚本启动失败: ${e.message}")
-                _state.update { it.copy(errorText = e.message ?: "脚本启动失败") }
+                appendLog("原生托管启动失败: ${e.message}")
+                _state.update { it.copy(errorText = e.message ?: "原生托管启动失败") }
             }
         }
     }
 
     private fun stopScriptOnly() {
-        stopRequested.set(true)
-        appendLog("已请求停止脚本")
+        userStoppedBot.set(true)
+        appendLog("已请求停止原生托管")
         _state.update { it.copy(scriptPaused = false, scriptStatusText = "正在停止...") }
         updateNotification()
-        val client = activeBackend?.result?.client
         serviceScope.launch(Dispatchers.IO) {
-            if (client != null) {
-                runCatching {
-                    val ur = client.unfreezePackages(listOf(AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG))
-                    if (THAWED_REGEX.find(ur.body)?.groupValues?.get(1)?.toIntOrNull()?.let { it > 0 } == true) {
-                        appendLog("停止脚本前已解冻阻塞进程: ${ur.body.trim()}")
-                    }
-                }
+            runCatching { botEngine.stop() }
+                .onFailure { appendLog("停止原生托管异常: ${it.message}") }
+            lastLoggedStatus = ""
+            _state.update {
+                it.copy(
+                    botRunning = false,
+                    scriptPaused = false,
+                    scriptStatusText = "托管已停止"
+                )
             }
-            for (i in 0 until 15) {
-                if (!_state.value.scriptConnected) break
-                delay(150L)
-            }
-            if (_state.value.scriptConnected) {
-                appendLog("脚本未在 2.25s 内响应停止，强制重启 RapidOCR 并断开桥接")
-                if (client != null) {
-                    runCatching { client.forceStop(AppConfig.RAPIDOCR_PKG) }
-                }
-                bridgeServer?.disconnectAllClients()
-                _state.update {
-                    it.copy(
-                        scriptConnected = false,
-                        scriptPaused = false,
-                        scriptStatusText = "脚本已停止"
-                    )
-                }
-                updateNotification()
-            } else if (_state.value.scriptStatusText == "正在停止...") {
-                _state.update {
-                    it.copy(
-                        scriptPaused = false,
-                        scriptStatusText = "脚本已停止"
-                    )
-                }
-                updateNotification()
-            }
+            appendLog("原生托管已停止（虚拟屏保持运行）")
+            updateNotification()
         }
     }
 
     fun togglePause() {
         if (!_state.value.vdRunning) return
         val next = !_state.value.scriptPaused
+        if (botEngine.isRunning()) {
+            botEngine.setPaused(next)
+        }
         _state.update { it.copy(scriptPaused = next) }
-        appendLog(if (next) "已暂停脚本（手操模式）" else "已恢复脚本运行")
+        appendLog(if (next) "已暂停原生托管（手操模式）" else "已恢复原生托管")
         updateNotification()
     }
 
@@ -503,10 +464,22 @@ class VirtualDisplayService : Service() {
     }
 
     fun relaunchGame() {
-        val r = activeBackend?.result ?: return
+        val backend = activeBackend ?: return
+        val r = backend.result
         serviceScope.launch(Dispatchers.IO) {
             val resp = r.client.launchComponent(AppConfig.PUBGM_COMPONENT)
             appendLog("拉回游戏: ${resp.body.trim().replace("\n", " ")}")
+            delay(1500)
+            if (!serviceStopping.get() && activeBackend === backend) {
+                clearGameBoosterIfBgQuietly(r.client)
+            }
+        }
+    }
+
+    private fun clearGameBoosterIfBgQuietly(client: DaemonClient) {
+        val resp = runCatching { client.clearGameBoosterIfBg(AppConfig.PUBGM_PKG) }.getOrNull()
+        if (resp != null && resp.status == DaemonClient.STATUS_OK && resp.body.contains("cleared=1")) {
+            appendLog("已解除副屏触发的主屏游戏防误触 (gb_boosting=0)")
         }
     }
 
@@ -520,10 +493,11 @@ class VirtualDisplayService : Service() {
 
     fun sendTouch(maskedAction: Int, actionIndex: Int, ids: IntArray, xs: FloatArray, ys: FloatArray) {
         val client = activeBackend?.result?.client ?: return
-        if (maskedAction == android.view.MotionEvent.ACTION_DOWN) {
-            if (config.load().autoPauseOnManualTouch && _state.value.scriptConnected && !_state.value.scriptPaused) {
+        if (maskedAction == MotionEvent.ACTION_DOWN) {
+            if (config.load().autoPauseOnManualTouch && botEngine.isRunning() && !botEngine.isPaused()) {
+                botEngine.setPaused(true)
                 _state.update { it.copy(scriptPaused = true) }
-                appendLog("检测到手操，已自动暂停脚本")
+                appendLog("检测到手操，已自动暂停原生托管")
                 updateNotification()
             }
         }
@@ -533,8 +507,9 @@ class VirtualDisplayService : Service() {
     }
 
     private fun stopAllAndSelf() {
-        stopRequested.set(true)
-        appendLog("正在停止脚本、销毁虚拟屏并恢复游戏声音...")
+        serviceStopping.set(true)
+        userStoppedBot.set(true)
+        appendLog("正在停止原生托管、销毁虚拟屏并恢复游戏声音...")
         _state.update { it.copy(busy = true) }
         previewJob?.cancel()
         watchdogJob?.cancel()
@@ -542,8 +517,9 @@ class VirtualDisplayService : Service() {
         val backend = activeBackend
         activeBackend = null
         serviceScope.launch {
-            if (backend != null) {
-                withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
+                runCatching { botEngine.stop() }
+                if (backend != null) {
                     runCatching { backend.stop() }
                 }
             }
@@ -603,11 +579,12 @@ class VirtualDisplayService : Service() {
             var pingFailCount = 0
             while (isActive) {
                 delay(10_000L)
-                if (stopRequested.get()) continue
+                if (serviceStopping.get()) continue
                 val backend = activeBackend ?: continue
                 val client = backend.result.client
                 val now = System.currentTimeMillis()
                 val settings = config.load()
+                val managedPkgs = listOf(packageName, AppConfig.PUBGM_PKG)
 
                 if (now - lastWakeLockRenewAt >= 60 * 60 * 1000L) {
                     acquireWakeLock(forceRenew = true)
@@ -625,10 +602,10 @@ class VirtualDisplayService : Service() {
                 }
                 pingFailCount = 0
 
+                clearGameBoosterIfBgQuietly(client)
+
                 val thawResp = runCatching {
-                    client.unfreezePackages(
-                        listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
-                    )
+                    client.unfreezePackages(managedPkgs)
                 }.getOrNull()
                 if (thawResp != null) {
                     val thawedCount = THAWED_REGEX.find(thawResp.body)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -639,11 +616,7 @@ class VirtualDisplayService : Service() {
 
                 if (!client.isPackageAlive(AppConfig.PUBGM_PKG)) {
                     appendLog("看门狗: 检测到和平精英进程退出，正在重新拉起")
-                    runCatching {
-                        client.whitelistPackages(
-                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
-                        )
-                    }
+                    runCatching { client.whitelistPackages(managedPkgs) }
                     if (settings.muteGameAudio) {
                         config.setAudioMutedDirty(true)
                         runCatching { client.setMuted(AppConfig.PUBGM_PKG, true) }
@@ -652,62 +625,50 @@ class VirtualDisplayService : Service() {
                         .onFailure { appendLog("看门狗: 重拉游戏失败: ${it.message}") }
                 }
 
-                val ui = _state.value
-                if (settings.autoStartScript && !stopRequested.get() && !ui.scriptPaused) {
-                    val disconnectedTooLong = !ui.scriptConnected &&
-                        scriptDisconnectedSince > 0L && (now - scriptDisconnectedSince) > 30_000L
-                    val hungTooLong = ui.scriptConnected &&
-                        lastScriptActivityAt > 0L && (now - lastScriptActivityAt) > 60_000L
-                    if (disconnectedTooLong || hungTooLong) {
-                        appendLog(
-                            if (disconnectedTooLong) "看门狗: 脚本断开超 30s，尝试重拉脚本"
-                            else "看门狗: 脚本超 60s 无心跳，重启 RapidOCR 并重拉脚本"
-                        )
-                        if (hungTooLong) {
-                            runCatching { client.forceStop(AppConfig.RAPIDOCR_PKG) }
-                            bridgeServer?.disconnectAllClients()
-                        }
-                        scriptDisconnectedSince = now
-                        lastScriptActivityAt = now
-                        withContext(Dispatchers.Main.immediate) {
-                            launchScriptOnly()
-                        }
-                    }
+                val lastHb = botEngine.getLastHeartbeatMs()
+                if (settings.autoStartBot && !userStoppedBot.get() && botEngine.isRunning() &&
+                    !botEngine.isPaused() && lastHb > 0L && (now - lastHb) > 90_000L
+                ) {
+                    appendLog("看门狗: 原生托管超 90s 无心跳，正在重启托管")
+                    runCatching { botEngine.stop() }
+                    val r = backend.result
+                    runCatching {
+                        botEngine.start(r.client, r.width, r.height) { config.load() }
+                    }.onFailure { appendLog("看门狗: 重启托管失败: ${it.message}") }
                 }
 
                 if (now - lastWhitelistRefreshAt >= 5 * 60 * 1000L) {
                     lastWhitelistRefreshAt = now
-                    runCatching {
-                        client.whitelistPackages(
-                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
-                        )
-                    }
+                    runCatching { client.whitelistPackages(managedPkgs) }
                 }
             }
         }
     }
 
     private fun restartSessionAfterCrash() {
-        if (stopRequested.get()) return
+        if (serviceStopping.get()) return
         serviceScope.launch {
-            if (stopRequested.get()) return@launch
+            if (serviceStopping.get()) return@launch
             appendLog("看门狗: 正在重建虚拟屏会话...")
             val old = activeBackend
             activeBackend = null
-            if (old != null) {
-                withContext(Dispatchers.IO) { runCatching { old.stop() } }
+            withContext(Dispatchers.IO) {
+                runCatching { botEngine.stop() }
+                if (old != null) {
+                    runCatching { old.stop() }
+                }
             }
             _state.update {
                 it.copy(
                     busy = false,
                     vdRunning = false,
-                    scriptConnected = false,
+                    botRunning = false,
                     scriptPaused = false
                 )
             }
             delay(1500)
-            if (!stopRequested.get()) {
-                startSession(autoLaunchScript = config.load().autoStartScript)
+            if (!serviceStopping.get()) {
+                startSession(autoLaunchBot = config.load().autoStartBot && !userStoppedBot.get())
             }
         }
     }
@@ -795,7 +756,7 @@ class VirtualDisplayService : Service() {
             else -> "AutoEasyPubgm 待机"
         }
         val text = when {
-            s.scriptPaused -> "脚本已暂停（点击查看副屏手操）"
+            s.scriptPaused -> "原生托管已暂停（点击查看副屏手操）"
             s.scriptStatusText.isNotBlank() -> s.scriptStatusText
             s.vdRunning -> "${s.width}×${s.height} · ${if (s.gameMuted) "静音" else "有声"}"
             else -> "正在准备..."

@@ -8,7 +8,6 @@ import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
-import android.widget.EditText
 import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
@@ -23,7 +22,6 @@ import com.easypubgm.autoeasypubgm.AppConfig
 import com.easypubgm.autoeasypubgm.PrivilegeMode
 import com.easypubgm.autoeasypubgm.R
 import com.easypubgm.autoeasypubgm.ResolutionPreset
-import com.easypubgm.autoeasypubgm.TouchBackend
 import com.easypubgm.autoeasypubgm.backend.PrivilegeHelper
 import com.easypubgm.autoeasypubgm.databinding.ActivityMainBinding
 import com.easypubgm.autoeasypubgm.service.SessionUiState
@@ -126,7 +124,7 @@ class MainActivity : AppCompatActivity() {
             val s = VirtualDisplayService.state.value
             if (!s.vdRunning) {
                 VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_ALL)
-            } else if (s.scriptConnected) {
+            } else if (s.botRunning) {
                 VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_STOP_SCRIPT)
             } else {
                 VirtualDisplayService.dispatch(this, VirtualDisplayService.ACTION_START_SCRIPT)
@@ -181,7 +179,7 @@ class MainActivity : AppCompatActivity() {
                 ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_red))
             binding.btnPrimaryToggle.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
         } else {
-            binding.btnPrimaryToggle.text = if (s.busy) "正在启动..." else "一键启动挂机（虚拟屏 + 游戏 + 脚本）"
+            binding.btnPrimaryToggle.text = if (s.busy) "正在启动..." else "一键启动挂机（虚拟屏 + 游戏 + 原生托管）"
             binding.btnPrimaryToggle.backgroundTintList =
                 ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_green))
             binding.btnPrimaryToggle.setTextColor(ContextCompat.getColor(this, R.color.bg_root))
@@ -195,15 +193,15 @@ class MainActivity : AppCompatActivity() {
         binding.btnMuteToggle.isEnabled = controlsEnabled
         binding.btnSendBack.isEnabled = controlsEnabled
 
-        binding.btnScriptToggle.text = if (s.scriptConnected) "停止脚本" else "启动脚本"
+        binding.btnScriptToggle.text = if (s.botRunning) "停止托管" else "启动托管"
         binding.btnScriptToggle.setIconResource(
-            if (s.scriptConnected) R.drawable.ic_close else R.drawable.ic_play
+            if (s.botRunning) R.drawable.ic_close else R.drawable.ic_play
         )
         binding.btnScriptToggle.iconTint = ColorStateList.valueOf(
-            ContextCompat.getColor(this, if (s.scriptConnected) R.color.accent_red else R.color.accent_green)
+            ContextCompat.getColor(this, if (s.botRunning) R.color.accent_red else R.color.accent_green)
         )
 
-        binding.btnPauseToggle.text = if (s.scriptPaused) "恢复脚本" else "暂停脚本"
+        binding.btnPauseToggle.text = if (s.scriptPaused) "恢复托管" else "暂停托管"
         binding.btnPauseToggle.setIconResource(
             if (s.scriptPaused) R.drawable.ic_play else R.drawable.ic_pause
         )
@@ -226,12 +224,12 @@ class MainActivity : AppCompatActivity() {
                 binding.tvScriptBadge.text = "已暂停"
                 binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_amber))
             }
-            s.scriptConnected -> {
+            s.botRunning -> {
                 binding.tvScriptBadge.text = "运行中"
                 binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
             }
             else -> {
-                binding.tvScriptBadge.text = "脚本未运行"
+                binding.tvScriptBadge.text = "托管未运行"
                 binding.tvScriptBadge.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
             }
         }
@@ -316,9 +314,6 @@ class MainActivity : AppCompatActivity() {
             if (!req) Toast.makeText(this, "Shizuku 服务未运行", Toast.LENGTH_SHORT).show()
         }
 
-        val rgTouch = view.findViewById<RadioGroup>(R.id.rgTouch)
-        rgTouch.check(if (current.touchBackend == TouchBackend.A11Y) R.id.rbTouchA11y else R.id.rbTouchInject)
-
         val rgRes = view.findViewById<RadioGroup>(R.id.rgResolution)
         when (current.resolution.id) {
             ResolutionPreset.ID_AUTO_POWER_SAVE, "1920x864" -> rgRes.check(R.id.rbRes1920)
@@ -348,9 +343,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val swMute = view.findViewById<SwitchMaterial>(R.id.swMuteAudio).apply { isChecked = current.muteGameAudio }
-        val swAutoScript = view.findViewById<SwitchMaterial>(R.id.swAutoStartScript).apply { isChecked = current.autoStartScript }
+        val swAutoBot = view.findViewById<SwitchMaterial>(R.id.swAutoStartScript).apply { isChecked = current.autoStartBot }
         val swAutoPause = view.findViewById<SwitchMaterial>(R.id.swAutoPauseTouch).apply { isChecked = current.autoPauseOnManualTouch }
-        val etPath = view.findViewById<EditText>(R.id.etScriptPath).apply { setText(current.targetScriptPath) }
+        val swSpawnEmote = view.findViewById<SwitchMaterial>(R.id.swSpawnEmote).apply { isChecked = current.spawnEmoteEnabled }
+        val swAutoLobbySetup = view.findViewById<SwitchMaterial>(R.id.swAutoLobbySetup).apply { isChecked = current.autoLobbySetupEnabled }
 
         MaterialAlertDialogBuilder(this)
             .setTitle("设置")
@@ -362,11 +358,6 @@ class MainActivity : AppCompatActivity() {
                     R.id.rbPrivRoot -> PrivilegeMode.ROOT
                     else -> PrivilegeMode.AUTO
                 }
-                val touchMode = if (rgTouch.checkedRadioButtonId == R.id.rbTouchInject) {
-                    TouchBackend.INJECT
-                } else {
-                    TouchBackend.A11Y
-                }
                 val resId = when (rgRes.checkedRadioButtonId) {
                     R.id.rbRes1600 -> "1600x720"
                     R.id.rbRes2400 -> "2400x1080"
@@ -377,13 +368,13 @@ class MainActivity : AppCompatActivity() {
                 config.save(
                     current.copy(
                         privilegeMode = privMode,
-                        touchBackend = touchMode,
                         resolution = chosenRes,
                         fps = chosenRes.defaultFps,
                         muteGameAudio = swMute.isChecked,
-                        autoStartScript = swAutoScript.isChecked,
+                        autoStartBot = swAutoBot.isChecked,
                         autoPauseOnManualTouch = swAutoPause.isChecked,
-                        targetScriptPath = etPath.text.toString().ifBlank { AppConfig.DEFAULT_SCRIPT_PATH }
+                        spawnEmoteEnabled = swSpawnEmote.isChecked,
+                        autoLobbySetupEnabled = swAutoLobbySetup.isChecked
                     )
                 )
                 refreshPrivilegeBadge()

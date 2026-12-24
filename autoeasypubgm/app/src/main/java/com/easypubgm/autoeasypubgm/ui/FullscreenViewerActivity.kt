@@ -104,7 +104,7 @@ class FullscreenViewerActivity : AppCompatActivity() {
                 )
                 binding.ivFsPause.setColorFilter(pColor)
                 binding.tvFsPause.setTextColor(pColor)
-                binding.tvFsPause.text = if (s.scriptPaused) "恢复脚本" else "暂停脚本"
+                binding.tvFsPause.text = if (s.scriptPaused) "恢复托管" else "暂停托管"
 
                 binding.ivFsMute.setImageResource(
                     if (s.gameMuted) R.drawable.ic_unmute else R.drawable.ic_mute

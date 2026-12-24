@@ -14,7 +14,6 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
-import android.util.Base64;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -1136,93 +1135,23 @@ public class DisplayDaemonCore {
                 return true;
             }
 
-            case "WAKE_OCR": {
-                if (p.length < 3) {
-                    writeTextResp(dos, STATUS_ERR, "USAGE: WAKE_OCR autojsPkg rapidPkg [svc1,svc2]");
-                    return true;
-                }
-                String autojsPkg = p[1];
-                String rapidPkg = p[2];
-                StringBuilder cmd = new StringBuilder();
-                cmd.append("dumpsys deviceidle whitelist +").append(shQuote(autojsPkg))
-                        .append(" +").append(shQuote(rapidPkg)).append(" >/dev/null 2>&1; ")
-                        .append("cmd appops set ").append(shQuote(autojsPkg)).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ")
-                        .append("cmd appops set ").append(shQuote(autojsPkg)).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ")
-                        .append("cmd appops set ").append(shQuote(rapidPkg)).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ")
-                        .append("cmd appops set ").append(shQuote(rapidPkg)).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ")
-                        .append("am set-inactive ").append(shQuote(rapidPkg)).append(" false >/dev/null 2>&1; ")
-                        .append("am set-standby-bucket ").append(shQuote(rapidPkg)).append(" active >/dev/null 2>&1");
-                if (p.length >= 4 && !p[3].isEmpty()) {
-                    String[] svcs = p[3].split(",");
-                    for (String svc : svcs) {
-                        if (!svc.isEmpty()) {
-                            cmd.append("; am startservice -n ").append(shQuote(rapidPkg + "/" + svc)).append(" >/dev/null 2>&1");
-                        }
-                    }
-                }
-                cmd.append("; echo OK");
-                String res = runSh(cmd.toString(), 12);
-                writeTextResp(dos, STATUS_OK, res);
-                return true;
-            }
-
-            case "WRITE_FILE": {
-                if (p.length < 3) {
-                    writeTextResp(dos, STATUS_ERR, "USAGE: WRITE_FILE b64Path b64Content");
-                    return true;
-                }
-                String path = new String(Base64.decode(p[1], Base64.NO_WRAP), StandardCharsets.UTF_8);
-                byte[] content = Base64.decode(p[2], Base64.NO_WRAP);
-                File target = new File(path);
-                File parent = target.getParentFile();
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs();
-                }
-                try (FileOutputStream fos = new FileOutputStream(target, false)) {
-                    fos.write(content);
-                    fos.flush();
-                }
-                writeTextResp(dos, STATUS_OK, "OK " + content.length);
-                return true;
-            }
-
-            case "READ_EXISTS": {
+            case "CLEAR_GB": {
                 if (p.length < 2) {
-                    writeTextResp(dos, STATUS_ERR, "USAGE: READ_EXISTS b64Path");
+                    writeTextResp(dos, STATUS_ERR, "USAGE: CLEAR_GB pkg");
                     return true;
                 }
-                String path = new String(Base64.decode(p[1], Base64.NO_WRAP), StandardCharsets.UTF_8);
-                File f = new File(path);
-                if (f.exists() && f.isFile() && f.length() > 0) {
-                    writeTextResp(dos, STATUS_OK, "1 " + f.length());
-                } else {
-                    writeTextResp(dos, STATUS_OK, "0 0");
-                }
-                return true;
-            }
-
-            case "START_AUTOJS": {
-                if (p.length < 2) {
-                    writeTextResp(dos, STATUS_ERR, "USAGE: START_AUTOJS b64ScriptPath [mode]");
-                    return true;
-                }
-                String scriptPath = new String(Base64.decode(p[1], Base64.NO_WRAP), StandardCharsets.UTF_8);
-                String mode = p.length >= 3 ? p[2] : "view_file";
-                String fileUri = "file://" + scriptPath;
-                String cmd;
-                if ("run_intent_extra".equals(mode)) {
-                    cmd = "am start --display 0 -a android.intent.action.VIEW" +
-                            " -n org.autojs.autojs6/org.autojs.autojs.external.open.RunIntentActivity" +
-                            " -d " + shQuote(fileUri) +
-                            " -t application/x-javascript" +
-                            " --es path " + shQuote(scriptPath);
-                } else {
-                    cmd = "am start --display 0 -a android.intent.action.VIEW" +
-                            " -n org.autojs.autojs6/org.autojs.autojs.external.open.RunIntentActivity" +
-                            " -d " + shQuote(fileUri) +
-                            " -t text/javascript";
-                }
-                String res = runSh(cmd, 10);
+                String pkg = p[1];
+                String cmd = "pkg=" + shQuote(pkg) + "; " +
+                        "gb=$(settings get secure gb_boosting 2>/dev/null); " +
+                        "gbpkg=$(settings get secure gb_boosting_pkg_name 2>/dev/null); " +
+                        "if [ \"$gb\" = \"1\" ] && [ \"$gbpkg\" = \"$pkg\" ]; then " +
+                        "  focus=$(dumpsys window displays 2>/dev/null | awk '/Display: mDisplayId=0/,/Display: mDisplayId=[^0]/' | grep -m1 'mCurrentFocus='); " +
+                        "  case \"$focus\" in " +
+                        "    *\"$pkg\"*) echo \"OK cleared=0\" ;; " +
+                        "    *) settings put secure gb_boosting 0 && settings put secure gb_boosting_pkg_name \"\" && echo \"OK cleared=1\" ;; " +
+                        "  esac; " +
+                        "else echo \"OK cleared=0\"; fi";
+                String res = runSh(cmd, 5);
                 writeTextResp(dos, res.startsWith("ERR:") ? STATUS_ERR : STATUS_OK, res);
                 return true;
             }

@@ -106,7 +106,7 @@
                             android:layout_height="wrap_content"
                             android:layout_gravity="center"
                             android:gravity="center"
-                            android:text="虚拟副屏未启动\n点击下方「一键启动挂机」开始"
+                            android:text="虚拟副屏未启动\n点击下方「一键启动挂机」开始\n无需 AutoJS6 · 内置离线 PP-OCRv6"
                             android:textColor="@color/text_muted"
                             android:textSize="14sp" />
 
@@ -171,7 +171,7 @@
                             android:background="@drawable/bg_pill"
                             android:paddingHorizontal="10dp"
                             android:paddingVertical="3dp"
-                            android:text="脚本未运行"
+                            android:text="托管未运行"
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp" />
 
@@ -209,7 +209,7 @@
                 android:layout_marginTop="14dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:text="一键启动挂机（虚拟屏 + 游戏 + 脚本）"
+                android:text="一键启动挂机（虚拟屏 + 游戏 + 原生托管）"
                 android:textColor="@color/bg_root"
                 android:textSize="15sp"
                 android:textStyle="bold"
@@ -265,7 +265,7 @@
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
                             android:paddingHorizontal="8dp"
-                            android:text="启动脚本"
+                            android:text="启动托管"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             app:backgroundTint="@color/bg_surface"
@@ -286,7 +286,7 @@
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
                             android:paddingHorizontal="8dp"
-                            android:text="暂停脚本"
+                            android:text="暂停托管"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             app:backgroundTint="@color/bg_surface"

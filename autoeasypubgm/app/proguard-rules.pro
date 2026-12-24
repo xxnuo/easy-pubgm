@@ -1,1 +1,2 @@
 -keep class com.easypubgm.autoeasypubgm.daemon.** { *; }
+-keep class com.benjaminwan.ocrlibrary.** { *; }

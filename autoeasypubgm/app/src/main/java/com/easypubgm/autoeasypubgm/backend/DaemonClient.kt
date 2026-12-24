@@ -1,6 +1,5 @@
 package com.easypubgm.autoeasypubgm.backend
 
-import android.util.Base64
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -142,29 +141,7 @@ class DaemonClient(
     fun watchFreezeUids(uids: List<Int>): DaemonResp =
         sendText("WATCH_FREEZE ${uids.joinToString(" ")}")
 
-    fun wakeOcr(autojsPkg: String, rapidPkg: String, services: List<String>): DaemonResp {
-        val svcArg = if (services.isNotEmpty()) " ${services.joinToString(",")}" else ""
-        return sendText("WAKE_OCR $autojsPkg $rapidPkg$svcArg")
-    }
-
-    fun writeFile(path: String, bytes: ByteArray): DaemonResp {
-        val b64Path = Base64.encodeToString(path.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
-        val b64Content = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        return sendText("WRITE_FILE $b64Path $b64Content")
-    }
-
-    fun fileExists(path: String): Pair<Boolean, Long> {
-        val b64Path = Base64.encodeToString(path.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
-        val r = sendText("READ_EXISTS $b64Path")
-        if (r.status != STATUS_OK) return false to 0L
-        val parts = r.body.trim().split(Regex("\\s+"))
-        return (parts.getOrNull(0) == "1") to (parts.getOrNull(1)?.toLongOrNull() ?: 0L)
-    }
-
-    fun startAutoJs(scriptPath: String, mode: String = "view_file"): DaemonResp {
-        val b64Path = Base64.encodeToString(scriptPath.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
-        return sendText("START_AUTOJS $b64Path $mode")
-    }
+    fun clearGameBoosterIfBg(pkg: String): DaemonResp = sendText("CLEAR_GB $pkg")
 
     fun sendKey(keyCode: Int): DaemonResp = sendText("KEY $keyCode", useTouchChannel = true)
 

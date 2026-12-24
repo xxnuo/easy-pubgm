@@ -1,0 +1,299 @@
+package com.easypubgm.autoeasypubgm.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+class VisionAndPlannerTest {
+    private val ON = (-1).toByte()
+    private val OFF = 0.toByte()
+
+    @Test
+    fun angleAndClampHelpers() {
+        assertEquals(0.0, VisionPrimitives.wrap180(0.0), 1e-6)
+        assertEquals(179.0, VisionPrimitives.wrap180(179.0), 1e-6)
+        assertEquals(-179.0, VisionPrimitives.wrap180(181.0), 1e-6)
+        assertEquals(-180.0, VisionPrimitives.wrap180(180.0), 1e-6)
+        assertEquals(120.0, VisionPrimitives.wrap180(-600.0), 1e-6)
+
+        assertEquals(0.0, VisionPrimitives.wrap360(360.0), 1e-6)
+        assertEquals(350.0, VisionPrimitives.wrap360(-10.0), 1e-6)
+        assertEquals(90.0, VisionPrimitives.wrap360(450.0), 1e-6)
+
+        assertEquals(2.0, VisionPrimitives.clamp(1.0, 2.0, 5.0), 1e-6)
+        assertEquals(5.0, VisionPrimitives.clamp(9.0, 2.0, 5.0), 1e-6)
+        assertEquals(3, VisionPrimitives.clampInt(3, 1, 5))
+        assertEquals(5.0, VisionPrimitives.hypot2(3.0, 4.0), 1e-6)
+    }
+
+    @Test
+    fun distanceTransformMatchesBruteForce() {
+        val w = 13
+        val h = 11
+        val mask = ByteArray(w * h) { ON }
+        val zeros = listOf(0 to 0, 6 to 5, 12 to 10, 2 to 9)
+        for ((zx, zy) in zeros) mask[zy * w + zx] = OFF
+
+        val dt = VisionPrimitives.distanceTransformL2(mask, w, h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var bestD2 = Int.MAX_VALUE
+                for ((zx, zy) in zeros) {
+                    val dx = x - zx
+                    val dy = y - zy
+                    val d2 = dx * dx + dy * dy
+                    if (d2 < bestD2) bestD2 = d2
+                }
+                assertEquals(sqrt(bestD2.toDouble()).toFloat(), dt[y * w + x], 1e-4f)
+            }
+        }
+    }
+
+    @Test
+    fun morphologyAndConnectedComponents() {
+        val w = 24
+        val h = 24
+        // Morph close fills a 1px gap inside a solid square
+        val gapMask = ByteArray(w * h)
+        for (y in 6..16) {
+            for (x in 6..16) {
+                if (x != 11) gapMask[y * w + x] = ON
+            }
+        }
+        val closed = VisionPrimitives.morphCloseEllipse(gapMask, w, h, 2)
+        assertEquals(ON, closed[11 * w + 11])
+
+        // Morph open removes an isolated 1px speck while keeping a solid disk
+        val speckMask = ByteArray(w * h)
+        speckMask[2 * w + 2] = ON
+        for (y in 10..18) for (x in 10..18) speckMask[y * w + x] = ON
+        val opened = VisionPrimitives.morphOpenEllipse(speckMask, w, h, 2)
+        assertEquals(OFF, opened[2 * w + 2])
+        assertEquals(ON, opened[14 * w + 14])
+
+        // Erode preserves edge-touching region along image boundary
+        val borderMask = ByteArray(w * h) { if (it < w * 8) ON else OFF }
+        val eroded = VisionPrimitives.erodeEllipse(borderMask, w, h, 2)
+        assertEquals(ON, eroded[0])
+        assertEquals(OFF, eroded[7 * w + 10])
+
+        // 8-connectivity merges diagonal pixels into one component
+        val ccMask = ByteArray(10 * 10)
+        ccMask[1 * 10 + 1] = ON
+        ccMask[2 * 10 + 2] = ON
+        ccMask[3 * 10 + 3] = ON
+        ccMask[8 * 10 + 8] = ON
+        val (labels, stats) = VisionPrimitives.connectedComponents8(ccMask, 10, 10)
+        assertEquals(2, stats.size)
+        assertEquals(labels[11], labels[33])
+        assertEquals(3, stats[0].area)
+        assertEquals(2.0, stats[0].cx, 1e-6)
+        assertEquals(2.0, stats[0].cy, 1e-6)
+        assertEquals(1, stats[1].area)
+        assertEquals(8, stats[1].left)
+    }
+
+    @Test
+    fun parseCompassTokens() {
+        assertEquals(45, VisionPrimitives.parseCompassToken("东北"))
+        assertEquals(135, VisionPrimitives.parseCompassToken(" se "))
+        assertEquals(225, VisionPrimitives.parseCompassToken("SW"))
+        assertEquals(315, VisionPrimitives.parseCompassToken("西北"))
+        assertEquals(0, VisionPrimitives.parseCompassToken("N"))
+        assertEquals(90, VisionPrimitives.parseCompassToken("东"))
+        assertEquals(180, VisionPrimitives.parseCompassToken("180"))
+        assertEquals(0, VisionPrimitives.parseCompassToken("360°"))
+        assertEquals(275, VisionPrimitives.parseCompassToken("275"))
+        assertNull(VisionPrimitives.parseCompassToken("361"))
+        assertNull(VisionPrimitives.parseCompassToken("abc"))
+        assertNull(VisionPrimitives.parseCompassToken(null))
+    }
+
+    @Test
+    fun mapProfileDetectionPrioritizesErangel() {
+        val erangel = FlightPlanner.detectMapProfileFromText("滑雪场 军事基地 P城")
+        assertEquals("ERANGEL", erangel.name)
+        assertEquals(44.0, erangel.maxGlidePx, 1e-6)
+        assertEquals("NUSA", FlightPlanner.detectMapProfileFromText("粉红沙滩 蓝海湾").name)
+        assertEquals("LIVIK", FlightPlanner.detectMapProfileFromText("冰港 米德斯坦").name)
+        assertEquals("SANHOK", FlightPlanner.detectMapProfileFromText("天堂度假村 派南").name)
+        assertEquals("KARAKIN", FlightPlanner.detectMapProfileFromText("黑岩镇 绿洲").name)
+        assertEquals("VIKENDI", FlightPlanner.detectMapProfileFromText("恐龙乐园 凛冬城").name)
+    }
+
+    private fun setRgb(rgb: ByteArray, size: Int, x: Int, y: Int, r: Int, g: Int, b: Int) {
+        if (x < 0 || x >= size || y < 0 || y >= size) return
+        val o = (y * size + x) * 3
+        rgb[o] = r.toByte()
+        rgb[o + 1] = g.toByte()
+        rgb[o + 2] = b.toByte()
+    }
+
+    private fun drawThickLine(
+        rgb: ByteArray,
+        size: Int,
+        x0: Double,
+        y0: Double,
+        x1: Double,
+        y1: Double,
+        halfWidth: Int,
+        r: Int,
+        g: Int,
+        b: Int
+    ) {
+        val steps = 450
+        for (i in 0..steps) {
+            val t = i.toDouble() / steps
+            val cx = (x0 + (x1 - x0) * t).roundToInt()
+            val cy = (y0 + (y1 - y0) * t).roundToInt()
+            for (dy in -halfWidth..halfWidth) {
+                for (dx in -halfWidth..halfWidth) {
+                    setRgb(rgb, size, cx + dx, cy + dy, r, g, b)
+                }
+            }
+        }
+    }
+
+    private fun buildSyntheticErangelRgb(size: Int = 320): ByteArray {
+        val rgb = ByteArray(size * size * 3)
+        // Deep blue ocean background: RGB(28, 86, 140) -> OpenCV HSV ~ (105, 204, 140)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                setRgb(rgb, size, x, y, 28, 86, 140)
+            }
+        }
+        // Main Erangel-like landmass covering interior [70..250, 65..235]
+        for (y in 65..235) {
+            for (x in 70..250) {
+                setRgb(rgb, size, x, y, 108, 122, 82)
+            }
+        }
+        // Inland lake [145..175, 130..160] — must NOT be kept as outer sea
+        for (y in 130..160) {
+            for (x in 145..175) {
+                setRgb(rgb, size, x, y, 28, 86, 140)
+            }
+        }
+        // Fake yellow UI badge inside bottom-left legend area (x<0.28S, y>=0.65S) — must be masked out
+        for (y in 230..248) {
+            for (x in 20..38) {
+                setRgb(rgb, size, x, y, 250, 225, 30)
+            }
+        }
+        // Flight path: horizontal-ish west->east at y=100, start=(30,100), plane=(110,100), end=(280,100)
+        // Already flown white segment [30..110], unflown brick-red segment [110..280]
+        drawThickLine(rgb, size, 30.0, 100.0, 110.0, 100.0, 2, 240, 240, 240)
+        drawThickLine(rgb, size, 110.0, 100.0, 280.0, 100.0, 2, 195, 55, 45)
+        // Bright yellow player #1 plane dot at (110, 100) radius 5
+        for (dy in -5..5) {
+            for (dx in -5..5) {
+                if (dx * dx + dy * dy <= 25) setRgb(rgb, size, 110 + dx, 100 + dy, 255, 225, 20)
+            }
+        }
+        return rgb
+    }
+
+    @Test
+    fun syntheticErangelSegmentationFlightLineAndOpenSeaRay() {
+        val size = 320
+        val rgb = buildSyntheticErangelRgb(size)
+        val deepWater = FlightPlanner.segmentDeepWater(rgb, size = size, erodeRadius = 5)
+
+        // Outer sea pixel is deep water; interior land and inland lake are NOT
+        assertEquals(ON, deepWater[20 * size + 20])
+        assertEquals(OFF, deepWater[100 * size + 160])
+        assertEquals(OFF, deepWater[145 * size + 160]) // inland lake filtered out
+
+        val fl = FlightPlanner.detectFlightLineAndPlane(rgb, size = size)
+        assertNotNull(fl)
+        fl!!
+        // Plane heading ~90 deg (east) because red lies to the right of yellow plane dot
+        assertTrue("heading=${fl.headingDeg}", abs(VisionPrimitives.wrap180(fl.headingDeg - 90.0)) < 5.0)
+        assertNotNull(fl.planePt)
+        assertTrue("planeX=${fl.planePt!!.first}", abs(fl.planePt!!.first - 110.0) < 6.0)
+        assertTrue("planeY=${fl.planePt!!.second}", abs(fl.planePt!!.second - 100.0) < 6.0)
+        assertTrue("sNow=${fl.sNow}", fl.sNow > 50.0)
+
+        // Flip direction verification
+        val origHdg = fl.headingDeg
+        fl.flipDirection()
+        assertEquals(180.0, abs(VisionPrimitives.wrap180(fl.headingDeg - origHdg)), 1e-4)
+        fl.flipDirection()
+
+        // Ray from (110, 100) should point north (0 deg) directly to open sea (~40px north vs >135px south)
+        val ray = FlightPlanner.findBestOpenSeaRay(deepWater, size, 110, 100)
+        assertNotNull(ray)
+        ray!!
+        assertTrue("rayDeg=${ray.thetaDeg}", abs(VisionPrimitives.wrap180(ray.thetaDeg - 0.0)) <= 10.0)
+        assertTrue("openSeaSpan=${ray.openSeaSpan}", ray.openSeaSpan > 30.0)
+    }
+
+    @Test
+    fun jumpPlannerVerticalDiveAndFullGlideWithErangelCap() {
+        val size = 320
+        val erangel = FlightPlanner.MAP_PROFILES.getValue("ERANGEL")
+        assertEquals(44.0, erangel.maxGlidePx, 1e-6)
+
+        // Case 1: A_VERTICAL_DIVE when flight path starts and drifts over deep water
+        val allWater = ByteArray(size * size) { ON }
+        val flWater = FlightPlanner.FlightLineInfo(
+            pStart = Pair(20.0, 40.0),
+            pEnd = Pair(280.0, 40.0),
+            uVec = Pair(1.0, 0.0),
+            L = 260.0,
+            headingDeg = 90.0,
+            planePt = Pair(50.0, 40.0),
+            sNow = 30.0,
+            edgeA = Pair(0.0, 40.0),
+            edgeB = Pair(319.0, 40.0),
+            redPx = 200
+        )
+        val vertPlan = FlightPlanner.planMinTimeWaterJump(allWater, size, flWater, erangel)
+        assertEquals("A_VERTICAL_DIVE", vertPlan.mode)
+        assertEquals(30.0, vertPlan.sStar, 1e-6)
+        assertEquals(24.0, vertPlan.tAir, 1e-6)
+        assertEquals(24.0, vertPlan.tTotal, 1e-6)
+
+        // Case 2: C_FULL_GLIDE across a narrow north-south land strip — heading south-east turn adds extraTurnDrift
+        val deepWater = ByteArray(size * size) { ON }
+        for (y in 80..240) {
+            for (x in 0 until size) {
+                deepWater[y * size + x] = OFF
+            }
+        }
+        // Flight line travels west->east inside northern edge of land strip at y=108
+        // Best ray from y=108 goes straight north (0 deg), relTurn = -90 deg -> extraTurnDrift = 3.0 px
+        val flCoast = FlightPlanner.FlightLineInfo(
+            pStart = Pair(20.0, 108.0),
+            pEnd = Pair(280.0, 108.0),
+            uVec = Pair(1.0, 0.0),
+            L = 260.0,
+            headingDeg = 90.0,
+            planePt = Pair(40.0, 108.0),
+            sNow = 20.0,
+            edgeA = Pair(0.0, 108.0),
+            edgeB = Pair(319.0, 108.0),
+            redPx = 220
+        )
+        val glidePlan = FlightPlanner.planMinTimeWaterJump(deepWater, size, flCoast, erangel)
+        assertEquals("C_FULL_GLIDE", glidePlan.mode)
+        // Discrete step=1.5px + 3px wide-bucket ties 0°..15° on flat shoreline (15° wins on oblique rawSpan), matching easypubgmv2.js
+        assertTrue("target=${glidePlan.targetHeadingDeg}", abs(VisionPrimitives.wrap180(glidePlan.targetHeadingDeg - 0.0)) <= 15.0)
+
+        val expectedExtra = (abs(VisionPrimitives.wrap180(glidePlan.targetHeadingDeg - 90.0)) / 180.0) * 6.0
+        val expectedDGlide = maxOf(glidePlan.distPx, glidePlan.clearDistPx + expectedExtra)
+        val expectedTAir = FlightPlanner.calcGlideAirTime(expectedDGlide, erangel)
+        assertEquals(expectedTAir, glidePlan.tAir, 1e-6)
+        assertTrue(glidePlan.tAir > erangel.glideBaseTime)
+
+        // Verify steep penalty beyond ERANGEL maxGlidePx=44.0 vs 50.0
+        val t44 = FlightPlanner.calcGlideAirTime(44.0, erangel)
+        val t48 = FlightPlanner.calcGlideAirTime(48.0, erangel)
+        assertEquals(16.0, t48 - t44, 1e-6) // 4.0 * (48 - 44)
+    }
+}

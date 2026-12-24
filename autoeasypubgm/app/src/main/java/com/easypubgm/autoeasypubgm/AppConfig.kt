@@ -13,16 +13,6 @@ enum class PrivilegeMode(val value: String, val label: String) {
     }
 }
 
-enum class TouchBackend(val value: String, val label: String) {
-    A11Y("a11y", "无障碍跨屏手势（推荐，与 V2 同源）"),
-    INJECT("inject", "系统注入（免开启 AutoJS6 无障碍）");
-
-    companion object {
-        fun fromValue(v: String?): TouchBackend =
-            entries.firstOrNull { it.value == v } ?: A11Y
-    }
-}
-
 data class ResolutionPreset(
     val id: String,
     val label: String,
@@ -54,13 +44,13 @@ data class ResolutionPreset(
 
 data class AppSettings(
     val privilegeMode: PrivilegeMode,
-    val touchBackend: TouchBackend,
     val resolution: ResolutionPreset,
     val fps: Float,
     val muteGameAudio: Boolean,
-    val autoStartScript: Boolean,
+    val autoStartBot: Boolean,
     val autoPauseOnManualTouch: Boolean,
-    val targetScriptPath: String
+    val spawnEmoteEnabled: Boolean = true,
+    val autoLobbySetupEnabled: Boolean = true
 )
 
 class AppConfig(context: Context) {
@@ -72,27 +62,26 @@ class AppConfig(context: Context) {
         )
         return AppSettings(
             privilegeMode = PrivilegeMode.fromValue(prefs.getString(KEY_PRIVILEGE_MODE, PrivilegeMode.AUTO.value)),
-            touchBackend = TouchBackend.fromValue(prefs.getString(KEY_TOUCH_BACKEND, TouchBackend.A11Y.value)),
             resolution = preset,
             fps = preset.defaultFps,
             muteGameAudio = prefs.getBoolean(KEY_MUTE_AUDIO, true),
-            autoStartScript = prefs.getBoolean(KEY_AUTO_START_SCRIPT, true),
+            autoStartBot = prefs.getBoolean(KEY_AUTO_START_SCRIPT, true),
             autoPauseOnManualTouch = prefs.getBoolean(KEY_AUTO_PAUSE_TOUCH, true),
-            targetScriptPath = prefs.getString(KEY_TARGET_SCRIPT, DEFAULT_SCRIPT_PATH)
-                ?.takeIf { it.isNotBlank() } ?: DEFAULT_SCRIPT_PATH
+            spawnEmoteEnabled = prefs.getBoolean(KEY_SPAWN_EMOTE_ENABLED, true),
+            autoLobbySetupEnabled = prefs.getBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, true)
         )
     }
 
     fun save(settings: AppSettings) {
         prefs.edit()
             .putString(KEY_PRIVILEGE_MODE, settings.privilegeMode.value)
-            .putString(KEY_TOUCH_BACKEND, settings.touchBackend.value)
             .putString(KEY_RESOLUTION, settings.resolution.id)
             .putFloat(KEY_FPS, settings.resolution.defaultFps)
             .putBoolean(KEY_MUTE_AUDIO, settings.muteGameAudio)
-            .putBoolean(KEY_AUTO_START_SCRIPT, settings.autoStartScript)
+            .putBoolean(KEY_AUTO_START_SCRIPT, settings.autoStartBot)
             .putBoolean(KEY_AUTO_PAUSE_TOUCH, settings.autoPauseOnManualTouch)
-            .putString(KEY_TARGET_SCRIPT, settings.targetScriptPath.trim())
+            .putBoolean(KEY_SPAWN_EMOTE_ENABLED, settings.spawnEmoteEnabled)
+            .putBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, settings.autoLobbySetupEnabled)
             .apply()
     }
 
@@ -105,21 +94,18 @@ class AppConfig(context: Context) {
     companion object {
         private const val PREFS_NAME = "autoeasypubgm_prefs"
         private const val KEY_PRIVILEGE_MODE = "privilege_mode"
-        private const val KEY_TOUCH_BACKEND = "touch_backend"
         private const val KEY_RESOLUTION = "resolution"
         private const val KEY_FPS = "fps"
         private const val KEY_MUTE_AUDIO = "mute_audio"
+        // Keep legacy key name so existing user preference migrates cleanly.
         private const val KEY_AUTO_START_SCRIPT = "auto_start_script"
         private const val KEY_AUTO_PAUSE_TOUCH = "auto_pause_touch"
-        private const val KEY_TARGET_SCRIPT = "target_script_path"
+        private const val KEY_SPAWN_EMOTE_ENABLED = "spawn_emote_enabled"
+        private const val KEY_AUTO_LOBBY_SETUP_ENABLED = "auto_lobby_setup_enabled"
         private const val KEY_AUDIO_MUTED_DIRTY = "audio_muted_dirty"
 
         const val PUBGM_PKG = "com.tencent.tmgp.pubgmhd"
         const val PUBGM_ACTIVITY = "com.epicgames.ue4.GameActivity"
         const val PUBGM_COMPONENT = "$PUBGM_PKG/$PUBGM_ACTIVITY"
-        const val AUTOJS_PKG = "org.autojs.autojs6"
-        const val RAPIDOCR_PKG = "io.github.supermonster003.autojs6.plugin.rapidocr.ppocrv6"
-        const val DEFAULT_SCRIPT_PATH = "/storage/emulated/0/Documents/脚本/easypubgmv2.js"
-        const val BRIDGE_PORT = 28765
     }
 }

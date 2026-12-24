@@ -137,7 +137,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
                     android:singleLine="true"
-                    android:text="暂停脚本"
+                    android:text="暂停托管"
                     android:textColor="@color/accent_amber"
                     android:textSize="11sp" />
             </LinearLayout>
