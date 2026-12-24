@@ -228,40 +228,44 @@ class DaemonClient(
 
     fun grabPreview(maxWidth: Int, lastSeq: Long): PreviewFrame? {
         synchronized(previewLock) {
-            var conn = previewConn
-            try {
-                if (conn == null || conn.socket.isClosed) {
-                    conn = openConn(4000)
-                    previewConn = conn
+            var lastErr: Throwable? = null
+            for (attempt in 0..1) {
+                var conn = previewConn
+                try {
+                    if (conn == null || conn.socket.isClosed) {
+                        conn = openConn(4000)
+                        previewConn = conn
+                    }
+                    writeCmd(conn.dos, "PREVIEW $maxWidth $lastSeq")
+                    val status = conn.dis.readInt()
+                    val bodyLen = conn.dis.readInt()
+                    if (status == STATUS_UNCHANGED) {
+                        if (bodyLen > 0) readBytes(conn.dis, bodyLen)
+                        return null
+                    }
+                    if (status != STATUS_OK) {
+                        readBytes(conn.dis, bodyLen)
+                        return null
+                    }
+                    val w = conn.dis.readInt()
+                    val h = conn.dis.readInt()
+                    val seq = conn.dis.readLong()
+                    val pixelLen = conn.dis.readInt()
+                    if (w <= 0 || h <= 0 || pixelLen != w * h * 2 || bodyLen != 20 + pixelLen) {
+                        throw IOException("Malformed PREVIEW header w=$w h=$h len=$pixelLen bodyLen=$bodyLen")
+                    }
+                    if (previewBuf.size != pixelLen) {
+                        previewBuf = ByteArray(pixelLen)
+                    }
+                    conn.dis.readFully(previewBuf, 0, pixelLen)
+                    return PreviewFrame(w, h, seq, previewBuf)
+                } catch (e: Throwable) {
+                    lastErr = e
+                    conn?.closeQuietly()
+                    previewConn = null
                 }
-                writeCmd(conn.dos, "PREVIEW $maxWidth $lastSeq")
-                val status = conn.dis.readInt()
-                val bodyLen = conn.dis.readInt()
-                if (status == STATUS_UNCHANGED) {
-                    if (bodyLen > 0) readBytes(conn.dis, bodyLen)
-                    return null
-                }
-                if (status != STATUS_OK) {
-                    readBytes(conn.dis, bodyLen)
-                    return null
-                }
-                val w = conn.dis.readInt()
-                val h = conn.dis.readInt()
-                val seq = conn.dis.readLong()
-                val pixelLen = conn.dis.readInt()
-                if (w <= 0 || h <= 0 || pixelLen != w * h * 2 || bodyLen != 20 + pixelLen) {
-                    throw IOException("Malformed PREVIEW header w=$w h=$h len=$pixelLen bodyLen=$bodyLen")
-                }
-                if (previewBuf.size != pixelLen) {
-                    previewBuf = ByteArray(pixelLen)
-                }
-                conn.dis.readFully(previewBuf, 0, pixelLen)
-                return PreviewFrame(w, h, seq, previewBuf)
-            } catch (e: Throwable) {
-                conn?.closeQuietly()
-                previewConn = null
-                throw e
             }
+            throw IOException("grabPreview failed: ${lastErr?.message}", lastErr)
         }
     }
 

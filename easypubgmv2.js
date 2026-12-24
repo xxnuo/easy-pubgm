@@ -79,7 +79,8 @@ var RUNTIME = {
     matchTimer: null,
     scoreRecordedForMatch: false,
     startupGraceDone: false,
-    lobbySetupDone: false
+    lobbySetupDone: false,
+    unknownDetectTicks: 0
 };
 
 var BRIDGE_HOST = '127.0.0.1';
@@ -3922,8 +3923,26 @@ function isLobbyScreen(topLeftResults, img) {
     return true;
 }
 
+function dismissShareRankingOverlay(img) {
+    var shareX = findBrightCloseX(img, normRegion(0.83, 0.01, 0.14, 0.12)) || {
+        x: Math.round(SCREEN.W * 0.862),
+        y: Math.round(SCREEN.H * 0.056)
+    };
+    tip('关闭分享名次页');
+    clickPoint(shareX.x, shareX.y, { maxOffset: 4, clickTime: 70 });
+    log('[STARTUP] closed share ranking overlay at (' + shareX.x + ',' + shareX.y + ')');
+    return shareX;
+}
+
 function dismissStartupOverlayIfAny(img, tlRes) {
     if (!CONFIG.STARTUP_POPUP_DISMISS_ENABLED || !img) return null;
+
+    // 0. 个人排名分享覆盖页（底部「保存至手机 / 和平营地 / QQ空间 / 朋友圈」）
+    var shareBarRes = detectText(img, { region: normRegion(0.10, 0.84, 0.85, 0.16), maxSideLen: 640, upscaleForLowRes: true });
+    if (findMatch(shareBarRes, '保存至手机|和平营地|QQ空间|朋友圈|分享战绩')) {
+        dismissShareRankingOverlay(img);
+        return 'SETTLEMENT';
+    }
 
     // 1. 登录公告弹窗
     var annRes = detectText(img, { region: normRegion(0.15, 0.08, 0.35, 0.38), maxSideLen: 640, upscaleForLowRes: true });
@@ -4351,16 +4370,25 @@ function handleDetect() {
         // 先查底部结算按钮（防止回大厅徽章/弹窗覆盖时误判）
         var botRes = detectText(img, { region: botRoi, tier: 'fast' });
         if (findMatch(botRes, '继续|返回大厅|退出观战|确定|暂不需要')) {
+            RUNTIME.unknownDetectTicks = 0;
             log('[STATE] DETECT -> SETTLEMENT (' + (nowMs() - t0) + 'ms)');
+            return STATE.SETTLEMENT;
+        }
+        if (findMatch(botRes, '保存至手机|和平营地|QQ空间|朋友圈|分享战绩')) {
+            RUNTIME.unknownDetectTicks = 0;
+            dismissShareRankingOverlay(img);
+            sleep(500);
             return STATE.SETTLEMENT;
         }
 
         var tlRes = detectText(img, { region: tlRoi, tier: 'fast' });
         if (findMatch(tlRes, '匹配中')) {
+            RUNTIME.unknownDetectTicks = 0;
             log('[STATE] DETECT -> MATCHING (' + (nowMs() - t0) + 'ms)');
             return STATE.MATCHING;
         }
         if (isLobbyScreen(tlRes, img)) {
+            RUNTIME.unknownDetectTicks = 0;
             log('[STATE] DETECT -> LOBBY (' + (nowMs() - t0) + 'ms)');
             tip('已识别大厅');
             if (!RUNTIME.startupGraceDone) {
@@ -4371,15 +4399,18 @@ function handleDetect() {
         }
         var wRes = detectWaterButtons(img, actRoi);
         if (wRes.diveHit || wRes.floatHit) {
+            RUNTIME.unknownDetectTicks = 0;
             log('[STATE] DETECT -> DIVING (' + (nowMs() - t0) + 'ms)');
             return STATE.DIVING;
         }
 
         if (findMatch(tlRes, '舱内')) {
+            RUNTIME.unknownDetectTicks = 0;
             log('[STATE] DETECT -> ON_PLANE (' + (nowMs() - t0) + 'ms)');
             return STATE.ON_PLANE;
         }
         if (findMatch(tlRes, '剩余')) {
+            RUNTIME.unknownDetectTicks = 0;
             var midCabinRes = detectText(img, { region: normRegion(0.15, 0.30, 0.40, 0.25), tier: 'fast' });
             if (findMatch(midCabinRes, '舱内') || findLeaveButton(img, false)) {
                 log('[STATE] DETECT -> ON_PLANE (' + (nowMs() - t0) + 'ms)');
@@ -4395,6 +4426,7 @@ function handleDetect() {
             return STATE.DETECT;
         }
         if (findMatch(tlRes, '人数')) {
+            RUNTIME.unknownDetectTicks = 0;
             log('[STATE] DETECT -> SPAWN_ISLAND (' + (nowMs() - t0) + 'ms)');
             return STATE.SPAWN_ISLAND;
         }
@@ -4402,12 +4434,27 @@ function handleDetect() {
         // 启动公告 / 提示 / 活动弹窗 / 全屏活动中心 / 误停留子页 自动关闭
         var overlayAction = dismissStartupOverlayIfAny(img, tlRes);
         if (overlayAction === 'SETTLEMENT') {
+            RUNTIME.unknownDetectTicks = 0;
             sleep(400);
             return STATE.SETTLEMENT;
         }
         if (overlayAction === 'DETECT') {
+            RUNTIME.unknownDetectTicks = 0;
             sleep(900);
             return STATE.DETECT;
+        }
+
+        RUNTIME.unknownDetectTicks = (RUNTIME.unknownDetectTicks || 0) + 1;
+        if (RUNTIME.unknownDetectTicks >= 12) {
+            RUNTIME.unknownDetectTicks = 0;
+            var fbClose = findBrightCloseX(img, normRegion(0.75, 0.01, 0.24, 0.18));
+            if (fbClose) {
+                log('[DETECT] unknown screen fallback close X at (' + fbClose.x + ',' + fbClose.y + ')');
+                tip('尝试关闭未知覆盖页');
+                clickPoint(fbClose.x, fbClose.y, { maxOffset: 4, clickTime: 70 });
+                sleep(700);
+                return STATE.DETECT;
+            }
         }
 
         tip('等待识别界面...');
@@ -5280,6 +5327,9 @@ function handleSettlement() {
 
                 tip('结算: ' + btn.label);
                 clickMatch(btn, { maxOffset: 8, clickTime: 70 });
+            } else if (findMatch(botRes, '保存至手机|和平营地|QQ空间|朋友圈|分享战绩')) {
+                idleTicks = 0;
+                dismissShareRankingOverlay(img);
             } else {
                 // 2. 无底部按钮时检查左上角是否已回到大厅
                 var tlRes = detectText(img, { region: tlRoi, tier: 'fast' });

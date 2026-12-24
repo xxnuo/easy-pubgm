@@ -549,8 +549,14 @@ public class DisplayDaemonCore {
 
     private void handlePreview(DataOutputStream dos, int reqMaxW, long lastSeq) throws Exception {
         synchronized (packLock) {
+            int dstW = Math.min(width, Math.max(160, reqMaxW));
+            dstW = (dstW / 2) * 2;
+            int dstH = Math.max(90, Math.round((float) height * dstW / (float) width));
+            dstH = (dstH / 2) * 2;
+
+            boolean sameSize = (lastPreviewW == dstW && lastPreviewH == dstH);
             long currentPending = frameSeq.get();
-            if (hasFrame && cachedSeq == lastSeq && currentPending == lastSeq) {
+            if (hasFrame && sameSize && cachedSeq == lastSeq && currentPending == lastSeq) {
                 dos.writeInt(STATUS_UNCHANGED);
                 dos.writeInt(0);
                 dos.flush();
@@ -560,19 +566,14 @@ public class DisplayDaemonCore {
                 writeTextResp(dos, STATUS_ERR, "NO_FRAME");
                 return;
             }
-            if (cachedSeq == lastSeq) {
+            if (sameSize && cachedSeq == lastSeq) {
                 dos.writeInt(STATUS_UNCHANGED);
                 dos.writeInt(0);
                 dos.flush();
                 return;
             }
 
-            int dstW = Math.min(width, Math.max(160, reqMaxW));
-            dstW = (dstW / 2) * 2;
-            int dstH = Math.max(90, Math.round((float) height * dstW / (float) width));
-            dstH = (dstH / 2) * 2;
-
-            if (previewBuf == null || lastPreviewW != dstW || lastPreviewH != dstH) {
+            if (previewBuf == null || !sameSize) {
                 previewBuf = new byte[dstW * dstH * 2];
                 previewXMap = new int[dstW];
                 previewYMap = new int[dstH];

@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,6 +123,8 @@ class VirtualDisplayService : Service() {
     private var bridgeServer: AutoJsBridgeServer? = null
     private var previewJob: Job? = null
     private var watchdogJob: Job? = null
+    private val previewWake = Channel<Unit>(Channel.CONFLATED)
+    private var lastLoggedStatus: String = ""
     private var wakeLock: PowerManager.WakeLock? = null
     private val stopRequested = AtomicBoolean(false)
     @Volatile private var lastScriptActivityAt: Long = 0L
@@ -169,6 +173,14 @@ class VirtualDisplayService : Service() {
                 lastScriptActivityAt = System.currentTimeMillis()
                 val trimmed = text.trim()
                 val m = STATUS_REGEX.find(trimmed)
+                val newStatus = if (m != null) m.groupValues[3] else trimmed
+                if (newStatus.isNotBlank() && newStatus != lastLoggedStatus) {
+                    val isWaitPlaneRepeat = newStatus.startsWith("等机 ") && lastLoggedStatus.startsWith("等机 ")
+                    if (!isWaitPlaneRepeat) {
+                        lastLoggedStatus = newStatus
+                        appendLog("[状态] $newStatus")
+                    }
+                }
                 _state.update { prev ->
                     if (m != null) {
                         prev.copy(
@@ -512,7 +524,7 @@ class VirtualDisplayService : Service() {
                 val client = activeBackend?.result?.client
                 val consumers = previewConsumers
                 if (client == null || consumers.isEmpty()) {
-                    delay(120)
+                    withTimeoutOrNull(120L) { previewWake.receive() }
                     continue
                 }
                 val maxW = consumers.values.maxOrNull() ?: 800
@@ -769,6 +781,8 @@ class VirtualDisplayService : Service() {
 
         fun registerPreviewConsumer(id: String, maxWidth: Int) {
             previewConsumers[id] = maxWidth
+            PreviewHub.lastSeq = -1L
+            instance?.previewWake?.trySend(Unit)
             instance?.ensurePreviewLoop()
         }
 
