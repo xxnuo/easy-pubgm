@@ -1,6 +1,7 @@
 package com.easypubgm.autoeasypubgm.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -357,5 +358,12 @@ class VisionAndPlannerTest {
         assertEquals("铂金II", NativeBotEngine.parseRankLevel(listOf(box("铂金2", 500, 320)), sw, sh))
         assertEquals("王牌3星", NativeBotEngine.parseRankLevel(listOf(box("超级王牌 3星", 500, 320)), sw, sh))
         assertEquals("战神", NativeBotEngine.parseRankLevel(listOf(box("无敌战神", 500, 320)), sw, sh))
+    }
+
+    @Test
+    fun topLeftHudBoxRejectsEmbeddedLivestreamRemain() {
+        assertTrue(NativeBotEngine.isTopLeftHudBox(OcrBox("剩余 98", 0.99f, 70, 12, 120, 32), 1280, 576))
+        assertTrue(NativeBotEngine.isTopLeftHudBox(OcrBox("人数 90", 0.99f, 85, 16, 135, 36), 1280, 576))
+        assertFalse(NativeBotEngine.isTopLeftHudBox(OcrBox("剩余 21", 0.99f, 328, 108, 366, 124), 1280, 576))
     }
 }

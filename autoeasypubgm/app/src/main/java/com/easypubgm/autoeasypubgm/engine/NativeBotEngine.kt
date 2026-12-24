@@ -1222,18 +1222,41 @@ class NativeBotEngine(
         return shareX
     }
 
-    private fun dismissStartupOverlayIfAny(frame: FrameBuffer, tlRes: List<OcrBox>): BotState? {
+    private fun findTopLeftHudMatch(boxes: List<OcrBox>, pattern: String): OcrBox? {
+        val re = Regex(pattern)
+        return boxes.firstOrNull { isTopLeftHudBox(it, screenW, screenH) && re.containsMatchIn(it.label) }
+    }
+
+    private fun hasBottomWhiteYellowModal(frame: FrameBuffer): Boolean {
+        val leftBright = frame.isRegionBright(frame.normRect(0.32, 0.82, 0.12, 0.16), 190)
+        val rightYellow = frame.countYellowRatio(frame.normRect(0.57, 0.82, 0.12, 0.16))
+        return leftBright >= 0.20 && rightYellow >= 0.15
+    }
+
+    private fun dismissStartupOverlayIfAny(
+        frame: FrameBuffer,
+        tlRes: List<OcrBox>,
+        bannerRes: List<OcrBox> = emptyList()
+    ): BotState? {
         // 1. Foreground modal dialog FIRST (before promo-btn check so dimmed background "立即前往" cannot swallow it)
         val popRes = ocrDetect(frame, frame.normRect(0.22, 0.28, 0.56, 0.55), maxSideLen = 640, upscaleForLowRes = true)
         val confirmBtn = findMatch(popRes, "确定")
         val cancelBtn = findMatch(popRes, "取消")
+        val isExitGamePrompt = findMatch(popRes, "退出游戏|离开游戏|确认退出") != null
+        if (isExitGamePrompt && cancelBtn != null) {
+            activityPopupClicks = 0
+            tip("取消退出游戏弹窗")
+            clickMatch(cancelBtn, maxOffset = 6, clickTime = 70)
+            log("[STARTUP] cancelled exit-game prompt")
+            return BotState.DETECT
+        }
         val isReconnectPrompt = findMatch(popRes, "重新进入竞赛|重新连接|重连|重新进入") != null
         val centerBright = if (cancelBtn != null && confirmBtn != null) {
             frame.isRegionBright(frame.normRect(0.32, 0.30, 0.36, 0.32), 170)
         } else {
             0.0
         }
-        if (confirmBtn != null && (isReconnectPrompt || (cancelBtn != null && centerBright > 0.4))) {
+        if (!isExitGamePrompt && confirmBtn != null && (isReconnectPrompt || (cancelBtn != null && centerBright > 0.4))) {
             activityPopupClicks = 0
             tip("处理弹窗: ${confirmBtn.label}")
             clickMatch(confirmBtn, maxOffset = 6, clickTime = 70)
@@ -1258,6 +1281,29 @@ class NativeBotEngine(
             tip("关闭公告弹窗")
             clickPoint(annX.x, annX.y, maxOffset = 4, clickTime = 70)
             log("[STARTUP] closed announcement popup at (${annX.x},${annX.y})")
+            return BotState.DETECT
+        }
+
+        // 3.5 Tournament livestream promo popup (no top-right X, bottom white/yellow buttons)
+        val isTournamentLive = findMatch(bannerRes, "总决赛|比赛时间|全国大赛|赛事直播|冠军赛|职业联赛") != null
+        if (isTournamentLive) {
+            activityPopupClicks++
+            if (hasBottomWhiteYellowModal(frame) && activityPopupClicks % 2 == 1) {
+                tip("关闭赛事弹窗")
+                clickNormalized(0.370, 0.905, maxOffset = 4, clickTime = 70)
+                log("[STARTUP] closed tournament live popup via left button clicks=$activityPopupClicks")
+            } else {
+                val closeX = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.75, 0.01, 0.24, 0.18))
+                if (closeX != null) {
+                    tip("关闭赛事弹窗")
+                    clickPoint(closeX.x, closeX.y, maxOffset = 4, clickTime = 70)
+                    log("[STARTUP] closed tournament live popup at (${closeX.x},${closeX.y}) clicks=$activityPopupClicks")
+                } else {
+                    runCatching { activeClient?.sendKey(4) }
+                    tip("返回关闭赛事弹窗")
+                    log("[STARTUP] sent BACK to close tournament live popup clicks=$activityPopupClicks")
+                }
+            }
             return BotState.DETECT
         }
 
@@ -1685,14 +1731,14 @@ class NativeBotEngine(
             return BotState.DIVING
         }
 
-        // 4. Plane / Flying / Spawn anchors
-        if (findMatch(tlRes, "舱内") != null) {
+        // 4. Plane / Flying / Spawn anchors (restricted to real top-left HUD so embedded video popups cannot trigger)
+        if (findTopLeftHudMatch(tlRes, "舱内") != null) {
             unknownDetectTicks = 0
             activityPopupClicks = 0
             log("[STATE] DETECT -> ON_PLANE (${nowMs() - t0}ms)")
             return BotState.ON_PLANE
         }
-        if (findMatch(tlRes, "剩余") != null) {
+        if (findTopLeftHudMatch(tlRes, "剩余") != null) {
             unknownDetectTicks = 0
             activityPopupClicks = 0
             val midCabinRes = ocrDetect(frame, frame.normRect(0.15, 0.30, 0.40, 0.25), maxSideLen = 640, upscaleForLowRes = true)
@@ -1709,7 +1755,7 @@ class NativeBotEngine(
             sleepCancelable(2000L)
             return BotState.DETECT
         }
-        if (findMatch(tlRes, "人数") != null) {
+        if (findTopLeftHudMatch(tlRes, "人数") != null) {
             unknownDetectTicks = 0
             activityPopupClicks = 0
             log("[STATE] DETECT -> SPAWN_ISLAND (${nowMs() - t0}ms)")
@@ -1726,7 +1772,7 @@ class NativeBotEngine(
         }
 
         // 6. Startup overlays / popups / stray pages
-        val overlayAction = dismissStartupOverlayIfAny(frame, tlRes)
+        val overlayAction = dismissStartupOverlayIfAny(frame, tlRes, bannerRes)
         if (overlayAction == BotState.SETTLEMENT) {
             unknownDetectTicks = 0
             sleepCancelable(400L)
@@ -1738,9 +1784,9 @@ class NativeBotEngine(
             return BotState.DETECT
         }
 
-        // 7. Unknown fallback close-X probe every 12 ticks
+        // 7. Unknown fallback probe every 8 ticks (close-X -> left bottom cancel -> BACK key)
         unknownDetectTicks++
-        if (unknownDetectTicks >= 12) {
+        if (unknownDetectTicks >= 8) {
             unknownDetectTicks = 0
             val fbClose = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.75, 0.01, 0.24, 0.18))
             if (fbClose != null) {
@@ -1750,6 +1796,18 @@ class NativeBotEngine(
                 sleepCancelable(700L)
                 return BotState.DETECT
             }
+            if (hasBottomWhiteYellowModal(frame)) {
+                log("[DETECT] unknown modal fallback left cancel button")
+                tip("尝试关闭未知弹窗")
+                clickNormalized(0.370, 0.905, maxOffset = 4, clickTime = 70)
+                sleepCancelable(700L)
+                return BotState.DETECT
+            }
+            runCatching { activeClient?.sendKey(4) }
+            tip("尝试返回关闭未知页")
+            log("[DETECT] unknown screen fallback BACK key")
+            sleepCancelable(700L)
+            return BotState.DETECT
         }
 
         tip("等待识别界面...")
@@ -2697,6 +2755,10 @@ class NativeBotEngine(
                 }
             }
             return bestSuffix
+        }
+
+        internal fun isTopLeftHudBox(box: OcrBox, screenW: Int, screenH: Int): Boolean {
+            return box.cx < screenW * 0.22 && box.cy < screenH * 0.14
         }
     }
 }
