@@ -243,6 +243,10 @@ class VirtualDisplayService : Service() {
                 runCatching { botEngine.stop() }
             }
             if (backend != null) {
+                if (gameThrottleApplied) {
+                    runCatching { backend.result.client.setCpuThrottled(AppConfig.PUBGM_PKG, false) }
+                    gameThrottleApplied = false
+                }
                 runCatching { backend.stop() }
                 if (dirty) {
                     if (PrivilegeHelper.restoreGameAudioRootBlocking(AppConfig.PUBGM_PKG)) {
@@ -553,6 +557,13 @@ class VirtualDisplayService : Service() {
             withContext(Dispatchers.IO) {
                 runCatching { botEngine.stop() }
                 if (backend != null) {
+                    if (gameThrottleApplied) {
+                        val res = runCatching { backend.result.client.setCpuThrottled(AppConfig.PUBGM_PKG, false) }.getOrNull()
+                        if (res != null) {
+                            appendLog("已恢复游戏 CPU (${res.body.trim()})")
+                        }
+                        gameThrottleApplied = false
+                    }
                     runCatching { backend.stop() }
                 }
             }

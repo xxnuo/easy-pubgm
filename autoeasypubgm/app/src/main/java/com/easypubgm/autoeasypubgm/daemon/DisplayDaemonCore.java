@@ -965,10 +965,32 @@ public class DisplayDaemonCore {
         if (myUid != 0) return "OK skipped=non_root";
         String mask = enable ? computePowerSaveCpuMaskHex() : computeAllCpuMaskHex();
         int nice = enable ? 10 : 0;
+        int fastDelta = enable ? 10 : -10;
         int ioPrio = enable ? 7 : 4;
+        String threadLoop =
+                "  ts_ok=0; taskset -a -p \"$mask\" \"$pid\" >/dev/null 2>&1 && ts_ok=1; " +
+                "  bulk=\"\"; " +
+                "  for t in /proc/$pid/task/*; do " +
+                "    [ -r \"$t/stat\" ] || continue; " +
+                "    tid=${t##*/}; " +
+                "    cnt=$((cnt+1)); " +
+                "    [ \"$ts_ok\" -eq 0 ] && taskset -p \"$mask\" \"$tid\" >/dev/null 2>&1; " +
+                "    IFS= read -r st < \"$t/stat\" 2>/dev/null || continue; " +
+                "    rest=${st##*') '}; " +
+                "    set -- $rest; " +
+                "    cur=${17}; " +
+                "    case \"$cur\" in ''|-|*[!0-9-]*) continue ;; esac; " +
+                "    d=$((target - cur)); " +
+                "    if [ \"$d\" -eq \"$fastDelta\" ]; then " +
+                "      bulk=\"$bulk $tid\"; " +
+                "    elif [ \"$d\" -ne 0 ]; then " +
+                "      renice -n \"$d\" -p \"$tid\" >/dev/null 2>&1; " +
+                "    fi; " +
+                "  done; " +
+                "  [ -n \"$bulk\" ] && renice -n \"$fastDelta\" -p $bulk >/dev/null 2>&1; ";
         String cmd;
         if (enable) {
-            cmd = "pkg=" + shQuote(pkg) + "; mask=" + shQuote(mask) + "; cnt=0; ucl=na; " +
+            cmd = "pkg=" + shQuote(pkg) + "; mask=" + shQuote(mask) + "; target=" + nice + "; fastDelta=" + fastDelta + "; cnt=0; ucl=na; " +
                     "if [ -d /dev/cpuctl ]; then " +
                     "  mkdir -p /dev/cpuctl/ae_game 2>/dev/null; " +
                     "  echo 0 > /dev/cpuctl/ae_game/cpu.uclamp.min 2>/dev/null; " +
@@ -979,23 +1001,15 @@ public class DisplayDaemonCore {
                     "fi; " +
                     "for pid in $(pidof \"$pkg\" 2>/dev/null); do " +
                     "  [ -w /dev/cpuctl/ae_game/cgroup.procs ] && echo \"$pid\" > /dev/cpuctl/ae_game/cgroup.procs 2>/dev/null; " +
-                    "  for t in /proc/$pid/task/*; do " +
-                    "    tid=${t##*/}; " +
-                    "    taskset -p \"$mask\" \"$tid\" >/dev/null 2>&1 && cnt=$((cnt+1)); " +
-                    "    renice -n " + nice + " -p \"$tid\" >/dev/null 2>&1; " +
-                    "  done; " +
+                    threadLoop +
                     "  ionice -c 2 -n " + ioPrio + " -p \"$pid\" >/dev/null 2>&1; " +
                     "done; " +
                     "echo \"OK applied=$cnt mask=0x$mask uclamp=$ucl nice=" + nice + "\"";
         } else {
-            cmd = "pkg=" + shQuote(pkg) + "; mask=" + shQuote(mask) + "; cnt=0; " +
+            cmd = "pkg=" + shQuote(pkg) + "; mask=" + shQuote(mask) + "; target=" + nice + "; fastDelta=" + fastDelta + "; cnt=0; " +
                     "for pid in $(pidof \"$pkg\" 2>/dev/null); do " +
                     "  [ -w /dev/cpuctl/foreground/cgroup.procs ] && echo \"$pid\" > /dev/cpuctl/foreground/cgroup.procs 2>/dev/null; " +
-                    "  for t in /proc/$pid/task/*; do " +
-                    "    tid=${t##*/}; " +
-                    "    taskset -p \"$mask\" \"$tid\" >/dev/null 2>&1 && cnt=$((cnt+1)); " +
-                    "    renice -n " + nice + " -p \"$tid\" >/dev/null 2>&1; " +
-                    "  done; " +
+                    threadLoop +
                     "  ionice -c 2 -n " + ioPrio + " -p \"$pid\" >/dev/null 2>&1; " +
                     "done; " +
                     "echo \"OK applied=$cnt mask=0x$mask nice=" + nice + "\"";
@@ -1008,7 +1022,10 @@ public class DisplayDaemonCore {
                 throttledPackages.remove(pkg);
                 if (throttledPackages.isEmpty()) {
                     try {
-                        runSh("rmdir /dev/cpuctl/ae_game 2>/dev/null || true", 3);
+                        runSh("if [ -r /dev/cpuctl/ae_game/cgroup.procs ] && [ -w /dev/cpuctl/foreground/cgroup.procs ]; then " +
+                                "for p in $(cat /dev/cpuctl/ae_game/cgroup.procs 2>/dev/null); do " +
+                                "echo \"$p\" > /dev/cpuctl/foreground/cgroup.procs 2>/dev/null; done; fi; " +
+                                "rmdir /dev/cpuctl/ae_game 2>/dev/null || true", 3);
                     } catch (Throwable ignored) {}
                 }
             }

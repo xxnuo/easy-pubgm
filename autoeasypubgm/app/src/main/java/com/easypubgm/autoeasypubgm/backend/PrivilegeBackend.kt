@@ -274,7 +274,7 @@ object PrivilegeHelper {
                 result.client.quit()
                 runCatching { proc.outputStream.close() }
                 runCatching {
-                    if (!proc.waitFor(800, TimeUnit.MILLISECONDS)) {
+                    if (!proc.waitFor(3500, TimeUnit.MILLISECONDS)) {
                         proc.destroyForcibly()
                     }
                 }
