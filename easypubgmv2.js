@@ -4547,24 +4547,60 @@ function handleOnPlane() {
     RUNTIME.activePlan = null;
 
     // 1. 开图前先读飞机 HUD 顶部指南针（精确真实航向）并检查是否已出现「离开」
+    var cpSamples = [];
+    var cpStable = false;
     var planeCompassDeg = null;
     var hadLeaveBeforeMap = false;
-    for (var cpTry = 0; cpTry < 2 && planeCompassDeg === null; cpTry++) {
+    var preImg0 = safeCapture();
+    if (preImg0) {
+        try {
+            hadLeaveBeforeMap = !!findLeaveButton(preImg0, false);
+            if (hadLeaveBeforeMap) {
+                var c0 = readCompassHeading(preImg0);
+                if (c0 !== null) cpSamples.push(c0);
+            }
+        } finally {
+            safeRecycle(preImg0);
+        }
+    }
+    if (!hadLeaveBeforeMap) {
+        sleep(600);
+    }
+    for (var cpIdx = 0; cpIdx < 3; cpIdx++) {
+        if (cpSamples.length >= 2) {
+            var lastA = cpSamples[cpSamples.length - 2];
+            var lastB = cpSamples[cpSamples.length - 1];
+            if (Math.abs(wrap180(lastB - lastA)) <= 15.0) {
+                planeCompassDeg = lastB;
+                cpStable = true;
+                break;
+            }
+        }
+        if (cpIdx > 0) sleep(cpSamples.length >= 2 ? 350 : 300);
         var preImg = safeCapture();
         if (preImg) {
             try {
-                planeCompassDeg = readCompassHeading(preImg);
-                if (cpTry === 0) {
-                    hadLeaveBeforeMap = !!findLeaveButton(preImg, false);
-                }
+                var cVal = readCompassHeading(preImg);
+                if (cVal !== null) cpSamples.push(cVal);
             } finally {
                 safeRecycle(preImg);
             }
         }
-        if (planeCompassDeg === null && cpTry === 0) sleep(120);
+    }
+    if (!cpStable && cpSamples.length >= 2) {
+        var sLast = cpSamples[cpSamples.length - 1];
+        for (var si = 0; si < cpSamples.length - 1; si++) {
+            if (Math.abs(wrap180(sLast - cpSamples[si])) <= 15.0) {
+                cpStable = true;
+                break;
+            }
+        }
+    }
+    if (planeCompassDeg === null && cpSamples.length > 0) {
+        planeCompassDeg = cpSamples[cpSamples.length - 1];
     }
     log('[PLANE] pre-map compass heading=' + (planeCompassDeg !== null ? planeCompassDeg + ' deg' : 'null') +
-        ' hadLeave=' + hadLeaveBeforeMap);
+        ' (stable=' + cpStable + ', samples=' + cpSamples.join(',') + ') hadLeave=' + hadLeaveBeforeMap);
 
     // 2. 开大地图 -> 单帧算完深海 + 航线 + 最优跳伞点 -> 立即关图（用完即关，绝不在图内久留）
     var mapMeta = openFullMapAndVerify();
@@ -4572,6 +4608,7 @@ function handleOnPlane() {
     var fl1 = null;
     var plan = null;
     var mapOpened = !!(mapMeta && mapMeta.isFullMap);
+    var mapClosed = false;
 
     if (mapOpened) {
         try {
@@ -4588,6 +4625,25 @@ function handleOnPlane() {
                         log('[WARN] abnormally high deepWater=' + (dwRatio * 100).toFixed(1) + '%');
                     }
                     fl1 = detectFlightLineAndPlane(map1, planeCompassDeg);
+                    var needUnbiased = false;
+                    if (planeCompassDeg !== null) {
+                        if (!fl1) {
+                            needUnbiased = true;
+                        } else {
+                            var rawAxisDiff = Math.abs(wrap180(fl1.headingDeg - planeCompassDeg));
+                            if (Math.min(rawAxisDiff, 180.0 - rawAxisDiff) > 25.0) {
+                                needUnbiased = true;
+                            }
+                        }
+                    }
+                    if (needUnbiased) {
+                        var flUnbiased = detectFlightLineAndPlane(map1, null);
+                        if (flUnbiased && flUnbiased.redPx >= 35 && (!fl1 || flUnbiased.redPx >= fl1.redPx)) {
+                            log('[MAP] using unbiased flight line (hdg=' + flUnbiased.headingDeg.toFixed(1) +
+                                ' redPx=' + flUnbiased.redPx + ') over biased prior');
+                            fl1 = flUnbiased;
+                        }
+                    }
                 } catch (e) {
                     log('[WARN] map analysis failed: ' + e);
                 } finally {
@@ -4608,8 +4664,45 @@ function handleOnPlane() {
                     }
                     if (hdgDiff > 25.0) {
                         log('[WARN] flight line heading (' + fl1.headingDeg.toFixed(1) +
-                            ') disagrees with compass (' + planeCompassDeg + '), discarding unreliable plan');
-                        fl1 = null;
+                            ') disagrees with pre-map compass (' + planeCompassDeg + '), checking post-map compass');
+                        if (!mapClosed) {
+                            closeFullMapIfOpen(mapMeta ? mapMeta.closePt : null);
+                            mapClosed = true;
+                        }
+                        sleep(450);
+                        var postCompassDeg = null;
+                        for (var pcTry = 0; pcTry < 2 && postCompassDeg === null; pcTry++) {
+                            var postImg = safeCapture();
+                            if (postImg) {
+                                try {
+                                    postCompassDeg = readCompassHeading(postImg);
+                                } finally {
+                                    safeRecycle(postImg);
+                                }
+                            }
+                            if (postCompassDeg === null && pcTry === 0) sleep(250);
+                        }
+                        if (postCompassDeg !== null) {
+                            var postDiff = Math.abs(wrap180(fl1.headingDeg - postCompassDeg));
+                            if (postDiff > 90.0) {
+                                var oldPostHdg = fl1.headingDeg;
+                                flipFlightLineDirection(fl1);
+                                log('[MAP] aligned flight direction by post-map compass (' + postCompassDeg + ' deg): ' +
+                                    oldPostHdg.toFixed(1) + ' -> ' + fl1.headingDeg.toFixed(1));
+                                postDiff = Math.abs(wrap180(fl1.headingDeg - postCompassDeg));
+                            }
+                            if (postDiff <= 25.0) {
+                                log('[MAP] recovered flight direction via post-map compass (' + postCompassDeg + ' deg): hdg=' +
+                                    fl1.headingDeg.toFixed(1) + ' diff=' + postDiff.toFixed(1));
+                            } else {
+                                log('[WARN] flight line heading (' + fl1.headingDeg.toFixed(1) +
+                                    ') still disagrees with post-map compass (' + postCompassDeg + '), discarding unreliable plan');
+                                fl1 = null;
+                            }
+                        } else {
+                            log('[WARN] post-map compass unreadable, discarding conflicting flight plan');
+                            fl1 = null;
+                        }
                     }
                 }
             }
@@ -4642,7 +4735,10 @@ function handleOnPlane() {
             releaseMats([deepWater]);
             deepWater = null;
             // 用完即关大地图，回到干净飞机 HUD 紧盯「离开」
-            closeFullMapIfOpen(mapMeta ? mapMeta.closePt : null);
+            if (!mapClosed) {
+                closeFullMapIfOpen(mapMeta ? mapMeta.closePt : null);
+                mapClosed = true;
+            }
         }
     } else {
         log('[WARN] full map failed to open, fallback to immediate jump');
