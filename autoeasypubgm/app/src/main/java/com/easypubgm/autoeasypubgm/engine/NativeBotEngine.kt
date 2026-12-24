@@ -71,6 +71,7 @@ class NativeBotEngine(
     private var calib: CalibData? = null
 
     private var activePlan: JumpPlan? = null
+    private var pendingWaterButtons: WaterButtons? = null
     private var totalLostScore: Int = 0
     private var currentLevel: String = ""
     private var scoreRecordedForMatch: Boolean = false
@@ -90,6 +91,7 @@ class NativeBotEngine(
         screenW = max(1, width)
         screenH = max(1, height)
         activePlan = null
+        pendingWaterButtons = null
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
         startupGraceDone = false
@@ -931,7 +933,7 @@ class NativeBotEngine(
             val desiredDx = cam.turnSign * err * cam.pxPerDeg
             val actualDx = swipeCameraHorizontal(desiredDx)
             if (actualDx == 0) break
-            sleepCancelable(160L)
+            sleepCancelable(180L)
 
             var hNext: Double? = capture()?.let { readCompassHeading(it) }
             var rTry = 0
@@ -1575,11 +1577,15 @@ class NativeBotEngine(
             }
             val ratio = aFrame.countYellowRatio(boxRect)
             if (ratio >= 0.015) {
-                val tx = matchHit?.cx?.toDouble() ?: (screenW * 0.713)
+                val tx = if (matchHit != null) {
+                    (boxRect.x + boxRect.w * 0.5).coerceAtLeast(4.0)
+                } else {
+                    screenW * 0.688
+                }
                 val ty = matchHit?.cy?.toDouble() ?: (screenH * 0.042)
-                clickPoint(tx, ty, maxOffset = 4, clickTime = 65)
-                log("[SETUP] toggled auto-match off try=${at + 1} yellow=${fmt(ratio, 3)}")
-                sleepCancelable(500L)
+                clickPoint(tx, ty, maxOffset = 3, clickTime = 65)
+                log("[SETUP] toggled auto-match off try=${at + 1} yellow=${fmt(ratio, 3)} pt=(${tx.roundToInt()},${ty.roundToInt()})")
+                sleepCancelable(550L)
             } else {
                 autoMatchOff = true
                 if (at == 0) log("[SETUP] auto-match already off yellow=${fmt(ratio, 3)}")
@@ -1822,6 +1828,7 @@ class NativeBotEngine(
         }
 
         activePlan = null
+        pendingWaterButtons = null
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
         hasActiveMatch = true
@@ -1835,7 +1842,7 @@ class NativeBotEngine(
         val startBtn = findMatch(tlRes, "开始游戏")
         if (startBtn != null) {
             clickMatch(startBtn, maxOffset = 8, clickTime = 70)
-            sleepCancelable(1200L)
+            sleepCancelable(750L)
             return BotState.MATCHING
         }
         if (findMatch(tlRes, "匹配中") != null) {
@@ -2008,6 +2015,7 @@ class NativeBotEngine(
     private fun handleOnPlane(): BotState {
         tip("上飞机，开图规划航线")
         activePlan = null
+        pendingWaterButtons = null
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
         hasActiveMatch = true
@@ -2024,31 +2032,37 @@ class NativeBotEngine(
                 readCompassHeading(pre0)?.let { cpSamples.add(it) }
             }
         }
-        if (!hadLeaveBeforeMap) {
-            sleepCancelable(600L)
-        }
-        for (cpIdx in 0 until 3) {
-            if (shouldStop()) return BotState.DETECT
-            if (cpSamples.size >= 2) {
-                val lastA = cpSamples[cpSamples.size - 2]
-                val lastB = cpSamples[cpSamples.size - 1]
-                if (abs(wrap180(lastB - lastA)) <= 15.0) {
-                    planeCompassDeg = lastB
-                    cpStable = true
-                    break
+        if (hadLeaveBeforeMap && cpSamples.isNotEmpty()) {
+            // LEAVE is already active; avoid wasting 1-2s on extra compass samples.
+            planeCompassDeg = cpSamples.last()
+            cpStable = true
+        } else {
+            if (!hadLeaveBeforeMap) {
+                sleepCancelable(500L)
+            }
+            for (cpIdx in 0 until 3) {
+                if (shouldStop()) return BotState.DETECT
+                if (cpSamples.size >= 2) {
+                    val lastA = cpSamples[cpSamples.size - 2]
+                    val lastB = cpSamples[cpSamples.size - 1]
+                    if (abs(wrap180(lastB - lastA)) <= 15.0) {
+                        planeCompassDeg = lastB
+                        cpStable = true
+                        break
+                    }
+                }
+                if (cpIdx > 0) sleepCancelable(if (cpSamples.size >= 2) 320L else 280L)
+                capture()?.let { pre ->
+                    readCompassHeading(pre)?.let { cpSamples.add(it) }
                 }
             }
-            if (cpIdx > 0) sleepCancelable(if (cpSamples.size >= 2) 350L else 300L)
-            capture()?.let { pre ->
-                readCompassHeading(pre)?.let { cpSamples.add(it) }
+            if (!cpStable && cpSamples.size >= 2) {
+                val sLast = cpSamples.last()
+                cpStable = cpSamples.dropLast(1).any { abs(wrap180(sLast - it)) <= 15.0 }
             }
-        }
-        if (!cpStable && cpSamples.size >= 2) {
-            val sLast = cpSamples.last()
-            cpStable = cpSamples.dropLast(1).any { abs(wrap180(sLast - it)) <= 15.0 }
-        }
-        if (planeCompassDeg == null && cpSamples.isNotEmpty()) {
-            planeCompassDeg = cpSamples.last()
+            if (planeCompassDeg == null && cpSamples.isNotEmpty()) {
+                planeCompassDeg = cpSamples.last()
+            }
         }
         log("[PLANE] pre-map compass=${planeCompassDeg?.let { "${fmt(it, 1)}deg" } ?: "null"} stable=$cpStable samples=${cpSamples.joinToString(",") { fmt(it, 0) }} hadLeave=$hadLeaveBeforeMap")
 
@@ -2056,6 +2070,7 @@ class NativeBotEngine(
         val mapMeta = openFullMapAndVerify()
         var plan: JumpPlan? = null
         var mapClosed = false
+        var mapCapturedAt = 0L
 
         if (mapMeta != null && mapMeta.isFullMap) {
             try {
@@ -2065,7 +2080,8 @@ class NativeBotEngine(
 
                 val mapFrame = capture()
                 if (mapFrame != null) {
-                    val tPlan = nowMs()
+                    mapCapturedAt = nowMs()
+                    val tPlan = mapCapturedAt
                     mapProfile = detectMapProfile(mapFrame, mapMeta.roi)
                     val mapRgb320 = mapFrame.extractAreaDownscaledRgb(mapMeta.roi, MAP_WORK_SIZE, MAP_WORK_SIZE)
                     val dw = FlightPlanner.segmentDeepWater(mapRgb320, MAP_WORK_SIZE, 5) { log(it) }
@@ -2141,8 +2157,9 @@ class NativeBotEngine(
                 }
 
                 if (deepWater != null && fl1 != null) {
+                    val rawSNow = fl1.sNow
+                    fl1.sNow = FlightPlanner.estimateEarliestLeaveS(fl1.L, rawSNow, hadLeaveBeforeMap)
                     if (!hadLeaveBeforeMap) {
-                        fl1.sNow = 0.0
                         fl1.planePt = null
                     }
                     val p = FlightPlanner.planMinTimeWaterJump(deepWater, MAP_WORK_SIZE, fl1, mapProfile)
@@ -2151,9 +2168,10 @@ class NativeBotEngine(
                     log(
                         "[MAP] plan mode=${p.mode} planeHdg=${fmt(fl1.headingDeg, 1)} L=${fmt(fl1.L, 1)} " +
                             "pStart=(${fmt(fl1.pStart.first, 0)},${fmt(fl1.pStart.second, 0)})->pEnd=(${fmt(fl1.pEnd.first, 0)},${fmt(fl1.pEnd.second, 0)}) " +
-                            "sNow=${fmt(p.sNow, 1)} sStar=${fmt(p.sStar, 1)} dist=${fmt(p.distPx, 1)}px effDist=${fmt(p.effDistPx, 1)}px " +
+                            "rawSNow=${fmt(rawSNow, 1)} sNow=${fmt(p.sNow, 1)} sStar=${fmt(p.sStar, 1)} dist=${fmt(p.distPx, 1)}px effDist=${fmt(p.effDistPx, 1)}px " +
                             "clearDist=${fmt(p.clearDistPx, 1)}px openSeaSpan=${fmt(p.openSeaSpan, 1)}px " +
-                            "tWait=${fmt(p.tWait, 1)}s tTotal=${fmt(p.tTotal, 1)}s targetHdg=${fmt(p.targetHeadingDeg, 1)} rel=${fmt(p.relTurnDeg, 1)}"
+                            "tWait=${fmt(p.tWait, 1)}s tAir=${fmt(p.tAir, 1)}s tTotal=${fmt(p.tTotal, 1)}s diveAfter=${fmt(p.diveAfterSec, 1)}s " +
+                            "targetHdg=${fmt(p.targetHeadingDeg, 1)} rel=${fmt(p.relTurnDeg, 1)}"
                     )
                 }
             } catch (t: Throwable) {
@@ -2171,17 +2189,8 @@ class NativeBotEngine(
         tip(if (plan != null) "等待离开 -> ${plan.targetHeadingDeg.roundToInt()}°" else "等待离开")
         var hardCap = nowMs() + 75_000L
         var firstLeaveAt = 0L
-        val vPlane = if (plan != null && plan.vPlane > 0.0) plan.vPlane else 4.5
-        val waitDist = when {
-            plan == null -> 0.0
-            !hadLeaveBeforeMap -> plan.sStar
-            else -> max(0.0, plan.sStar - plan.sNow)
-        }
-        val waitAfterLeaveMs = if (plan != null && waitDist > 6.0) {
-            min(62_000L, ((waitDist / vPlane) * 1000.0).roundToInt().toLong())
-        } else {
-            0L
-        }
+        val elapsedSinceMapMs = if (hadLeaveBeforeMap && mapCapturedAt > 0L) max(0L, nowMs() - mapCapturedAt) else 0L
+        val waitAfterLeaveMs = computeWaitAfterLeaveMs(plan, hadLeaveBeforeMap, elapsedSinceMapMs)
         var airborneStreak = 0
         var pollIdx = 0
         var lastWaitTipAt = 0L
@@ -2199,7 +2208,7 @@ class NativeBotEngine(
                     lastWaitTipAt = firstLeaveAt
                     hardCap = max(hardCap, firstLeaveAt + waitAfterLeaveMs + 12_000L)
                     if (waitAfterLeaveMs > 0L) {
-                        log("[PLANE] LEAVE appeared, waiting ${fmt(waitAfterLeaveMs / 1000.0, 1)}s for sStar=${fmt(plan!!.sStar, 1)}")
+                        log("[PLANE] LEAVE appeared, waiting ${fmt(waitAfterLeaveMs / 1000.0, 1)}s for sStar=${fmt(plan!!.sStar, 1)} (sNow=${fmt(plan.sNow, 1)})")
                         tip("等机 ${fmt(waitAfterLeaveMs / 1000.0, 1)}s 后跳伞")
                     }
                 } else if (waitAfterLeaveMs > 0L && nowMs() - lastWaitTipAt >= 2000L) {
@@ -2211,7 +2220,7 @@ class NativeBotEngine(
                 }
                 if (nowMs() - firstLeaveAt >= waitAfterLeaveMs) {
                     clickMatch(leaveHit, maxOffset = 8, clickTime = 70)
-                    sleepCancelable(240L)
+                    sleepCancelable(200L)
                     var retried = false
                     capture()?.let { confirmFrame ->
                         findLeaveButton(confirmFrame, false)?.let { again ->
@@ -2221,6 +2230,21 @@ class NativeBotEngine(
                     }
                     log("[PLANE] clicked LEAVE afterLeave=${fmt((nowMs() - firstLeaveAt) / 1000.0, 1)}s retried=$retried")
                     break
+                }
+            } else if (firstLeaveAt == 0L && (pollIdx % 4) == 2) {
+                // If auto-match somehow paired teammates, cancel follow so LEAVE appears immediately
+                val followHit = findMatch(
+                    ocrDetect(jFrame, jFrame.normRect(0.0, 0.35, 0.38, 0.55), maxSideLen = 640, upscaleForLowRes = true),
+                    "取消跟随"
+                ) ?: findMatch(
+                    ocrDetect(jFrame, jFrame.normRect(0.62, 0.35, 0.38, 0.55), maxSideLen = 640, upscaleForLowRes = true),
+                    "取消跟随"
+                )
+                if (followHit != null) {
+                    tip("取消跟随队友")
+                    clickMatch(followHit, maxOffset = 6, clickTime = 70)
+                    log("[PLANE] cancelled teammate follow at (${followHit.cx},${followHit.cy})")
+                    sleepCancelable(300L)
                 }
             } else if ((pollIdx % 2) == 1) {
                 if (hasPositiveAirborneHud(jFrame)) {
@@ -2235,18 +2259,21 @@ class NativeBotEngine(
                 }
             }
             pollIdx++
-            sleepCancelable(250L)
+            sleepCancelable(220L)
         }
         return BotState.FLYING
     }
 
     private fun handleFlying(): BotState {
-        tip("离机等待动画 1.5s")
+        tip("离机等待动画 1.0s")
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
+        pendingWaterButtons = null
         sleepCancelable(EXIT_PLANE_ANIM_WAIT_MS)
 
         val plan = activePlan
+        var divedToSea = false
+        var diveTriggerMs = -1L
         if (plan != null) {
             tip("闭环转向 ${plan.targetHeadingDeg.roundToInt()}°")
             val tol = if (plan.mode == "A_VERTICAL_DIVE") 14.0 else 8.0
@@ -2256,12 +2283,21 @@ class NativeBotEngine(
                 maxSteps = 4,
                 fallbackPlaneHeading = plan.planeHeadingDeg
             )
-            if (plan.mode == "A_VERTICAL_DIVE") {
-                tip("深海上空垂直俯冲速降")
-                lookDown()
-            } else {
-                tip("全程抬头滑翔飞向深海")
-                lookUp()
+            when (plan.mode) {
+                "A_VERTICAL_DIVE" -> {
+                    tip("深海上空垂直俯冲速降")
+                    lookDown()
+                    divedToSea = true
+                }
+                "B_GLIDE_THEN_DIVE" -> {
+                    diveTriggerMs = (plan.diveAfterSec * 1000.0).roundToInt().toLong()
+                    tip("抬头冲海 ${fmt(plan.diveAfterSec, 1)}s 后垂直速降")
+                    lookUp()
+                }
+                else -> {
+                    tip("全程抬头滑翔飞向深海")
+                    lookUp()
+                }
             }
         } else {
             tip("无航线计划，抬头前飞")
@@ -2272,7 +2308,7 @@ class NativeBotEngine(
 
         val flyStartAt = nowMs()
         var headingChecksDone = 0
-        var nextHeadingCheckAt = 4_000L
+        var nextHeadingCheckAt = 3_200L
         var botTick = 0
         val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
@@ -2280,12 +2316,13 @@ class NativeBotEngine(
         try {
             while (!shouldStop()) {
                 val frame = capture() ?: run {
-                    sleepCancelable(500L)
+                    sleepCancelable(400L)
                     continue
                 }
                 val wRes = detectWaterButtons(frame, actRoi)
                 if (wRes.diveHit != null || wRes.floatHit != null) {
-                    log("[FLY] water detected dive=${wRes.diveHit != null} float=${wRes.floatHit != null} -> DIVING")
+                    pendingWaterButtons = wRes
+                    log("[FLY] water detected in ${fmt((nowMs() - flyStartAt) / 1000.0, 1)}s dive=${wRes.diveHit != null} float=${wRes.floatHit != null} -> DIVING")
                     return BotState.DIVING
                 }
                 val flyElapsed = nowMs() - flyStartAt
@@ -2297,33 +2334,62 @@ class NativeBotEngine(
                     }
                 }
 
-                if (plan != null && headingChecksDone < 2 && (nowMs() - flyStartAt) >= nextHeadingCheckAt) {
+                if (plan != null && !divedToSea && headingChecksDone < 2 && flyElapsed >= nextHeadingCheckAt) {
                     stopSprintThread()
-                    sleepCancelable(180L)
+                    sleepCancelable(150L)
                     val hNow = capture()?.let { readCompassHeading(it) }
                     headingChecksDone++
-                    nextHeadingCheckAt = 10_000L
+                    nextHeadingCheckAt = 8_000L
                     if (hNow != null) {
                         val hErr = wrap180(plan.targetHeadingDeg - hNow)
                         log("[FLY] mid-air check #$headingChecksDone cur=${fmt(hNow, 1)} target=${fmt(plan.targetHeadingDeg, 1)} err=${fmt(hErr, 1)}")
                         if (abs(hErr) > 18.0) {
                             tip("空中修正航向 ${plan.targetHeadingDeg.roundToInt()}°")
                             turnToHeading(plan.targetHeadingDeg, tol = 10.0, maxSteps = 3)
-                            if (plan.mode != "A_VERTICAL_DIVE") {
+                            if (diveTriggerMs > 0L) {
+                                // Compensate horizontal distance lost during mid-air re-turn
+                                diveTriggerMs += 2_000L
+                            }
+                            if (plan.mode != "A_VERTICAL_DIVE" && (diveTriggerMs <= 0L || (nowMs() - flyStartAt) < diveTriggerMs - 1_000L)) {
                                 lookUp()
                             }
                         }
                     } else {
                         log("[FLY] mid-air check #$headingChecksDone compass unreadable")
                     }
+                    // Seamlessly transition to vertical dive right after mid-air check if dive window arrived
+                    val afterCheckElapsed = nowMs() - flyStartAt
+                    if (!divedToSea && diveTriggerMs > 0L && afterCheckElapsed >= diveTriggerMs - 1_000L) {
+                        tip("已进深海上空，低头垂直速降")
+                        lookDown()
+                        divedToSea = true
+                        log("[FLY] B_GLIDE_THEN_DIVE switched to vertical dive at ${fmt(afterCheckElapsed / 1000.0, 1)}s (planned=${fmt(diveTriggerMs / 1000.0, 1)}s)")
+                    }
                     startSprintThread()
                 }
 
-                if (nowMs() - flyStartAt > 105_000L) {
+                if (plan != null && !divedToSea && diveTriggerMs > 0L && (nowMs() - flyStartAt) >= diveTriggerMs) {
+                    stopSprintThread()
+                    sleepCancelable(120L)
+                    tip("已进深海上空，低头垂直速降")
+                    lookDown()
+                    divedToSea = true
+                    log("[FLY] B_GLIDE_THEN_DIVE switched to vertical dive at ${fmt((nowMs() - flyStartAt) / 1000.0, 1)}s (planned=${fmt(diveTriggerMs / 1000.0, 1)}s)")
+                    startSprintThread()
+                }
+
+                if (flyElapsed > 105_000L) {
                     log("[WARN] flying timeout 105s -> DETECT")
                     return BotState.DETECT
                 }
-                sleepCancelable(FLY_POLL_MS)
+                val basePollMs = if (flyElapsed >= 16_000L) FLY_FAST_POLL_MS else FLY_POLL_MS
+                val pollMs = if (!divedToSea && diveTriggerMs > 0L) {
+                    val remainToDive = diveTriggerMs - (nowMs() - flyStartAt)
+                    if (remainToDive in 1L until basePollMs) max(200L, remainToDive) else basePollMs
+                } else {
+                    basePollMs
+                }
+                sleepCancelable(pollMs)
             }
         } finally {
             stopSprintThread()
@@ -2331,30 +2397,31 @@ class NativeBotEngine(
         return BotState.DETECT
     }
 
-    private fun isSprintLocked(frame: FrameBuffer, blRoi: IntRect): Boolean {
+    private fun isSprintLocked(frame: FrameBuffer, blRoi: IntRect, pixelOnly: Boolean = false): Boolean {
         if (VisionPrimitives.detectYellowSprintDisk(frame, blRoi) != null) return true
+        if (pixelOnly) return false
         val blRes = ocrDetect(frame, blRoi, maxSideLen = 640, upscaleForLowRes = true)
         return findMatch(blRes, "冲刺") != null
     }
 
     private fun unlockSprintJoystick(jc: JoystickCoords, pullRatio: Double) {
         val yEnd = min(screenH - 16, jc.joyY + (screenH * pullRatio).roundToInt())
-        swipePath(220, floatArrayOf(jc.joyX.toFloat(), jc.joyY.toFloat(), jc.joyX.toFloat(), yEnd.toFloat()))
-        sleepCancelable(260L)
+        swipePath(200, floatArrayOf(jc.joyX.toFloat(), jc.joyY.toFloat(), jc.joyX.toFloat(), yEnd.toFloat()))
+        sleepCancelable(160L)
     }
 
-    private fun unlockSprintAndVerify(jc: JoystickCoords, blRoi: IntRect): Boolean {
+    private fun unlockSprintAndVerify(jc: JoystickCoords, blRoi: IntRect, fastPixelFirst: Boolean = true): Boolean {
         stopSprintThread()
-        sleepCancelable(350L)
+        sleepCancelable(160L)
         for (i in 0 until 3) {
             if (shouldStop()) return false
             unlockSprintJoystick(jc, if (i == 0) 0.13 else 0.16)
             if (i > 0) {
                 clickPoint(jc.joyX, jc.joyY, maxOffset = 0, clickTime = 70)
-                sleepCancelable(180L)
+                sleepCancelable(140L)
             }
             val uFrame = capture() ?: continue
-            if (!isSprintLocked(uFrame, blRoi)) {
+            if (!isSprintLocked(uFrame, blRoi, pixelOnly = fastPixelFirst && i == 0)) {
                 log("[DIVE] sprint lock cleared try=${i + 1}")
                 return true
             }
@@ -2387,29 +2454,37 @@ class NativeBotEngine(
         val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
         val blRoi = normRect(0.04, 0.35, 0.38, 0.58)
+        var initialWater = pendingWaterButtons
+        pendingWaterButtons = null
 
         for (attempt in 0 until 3) {
             if (shouldStop()) return
-            unlockSprintAndVerify(jc, blRoi)
+            unlockSprintAndVerify(jc, blRoi, fastPixelFirst = attempt == 0)
 
             var diveHit: OcrBox? = null
             var floatHit: OcrBox? = null
-            capture()?.let { frame ->
-                val wRes = detectWaterButtons(frame, actRoi)
-                diveHit = wRes.diveHit
-                floatHit = wRes.floatHit
+            if (attempt == 0 && initialWater != null) {
+                diveHit = initialWater.diveHit
+                floatHit = initialWater.floatHit
+                initialWater = null
+            } else {
+                capture()?.let { frame ->
+                    val wRes = detectWaterButtons(frame, actRoi)
+                    diveHit = wRes.diveHit
+                    floatHit = wRes.floatHit
+                }
             }
 
             tip(if (attempt == 0) "下潜沉入水下" else "补按下潜确认入水(${attempt + 1})")
             val mode = pressDiveTarget(diveHit, floatHit)
             log("[DIVE] hold dive via $mode attempt=${attempt + 1} dive=${diveHit != null} float=${floatHit != null}")
-            sleepCancelable(320L)
+            sleepCancelable(200L)
 
             val vFrame = capture() ?: return
             val vBot = ocrDetect(vFrame, botRoi, maxSideLen = 480, upscaleForLowRes = true)
             if (findMatch(vBot, "继续|返回大厅|退出观战|确定") != null) return
 
-            val sprintStillOn = isSprintLocked(vFrame, blRoi)
+            val sprintStillOn = isSprintLocked(vFrame, blRoi, pixelOnly = false)
             val vWater = detectWaterButtons(vFrame, actRoi)
             val hasFloat = vWater.floatHit != null
             val hasDive = vWater.diveHit != null
@@ -2426,7 +2501,7 @@ class NativeBotEngine(
         tip("水下静止等待成盒")
         val diveStartAt = nowMs()
         var recheckStage = 0
-        val recheckTimes = longArrayOf(50_000L, 85_000L)
+        val recheckTimes = longArrayOf(50_000L, 75_000L)
         val jc = getJoystickCoords()
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
         val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
@@ -2438,11 +2513,15 @@ class NativeBotEngine(
 
         while (!shouldStop()) {
             val frame = capture() ?: run {
-                sleepCancelable(800L)
+                sleepCancelable(600L)
                 continue
             }
             val elapsed = nowMs() - diveStartAt
-            val maxSkips = if (elapsed < 25_000L) 2 else 1
+            val maxSkips = when {
+                elapsed < 25_000L -> 2
+                elapsed < 45_000L -> 1
+                else -> 0
+            }
             frame.sampleRoiLuma(botRoi, out = curBotSig)
             if (!(hasSig && diffSkips < maxSkips && FrameBuffer.meanAbsDiff(prevBotSig, curBotSig) < 2.5)) {
                 val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
@@ -2457,13 +2536,21 @@ class NativeBotEngine(
                 diffSkips++
             }
             if (recheckStage < recheckTimes.size && elapsed > recheckTimes[recheckStage]) {
+                val isFirstStage = recheckStage == 0
                 val elapsedS = (recheckTimes[recheckStage] / 1000L).toInt()
                 recheckStage++
-                val sLocked = isSprintLocked(frame, blRoi)
+                val sLocked = isSprintLocked(frame, blRoi, pixelOnly = false)
                 val wRes = detectWaterButtons(frame, actRoi)
-                if (sLocked || wRes.diveHit != null || wRes.floatHit != null) {
+                // At 50s (just before normal ~54s drowning), only resubmerge if still on surface (diveHit/sprint).
+                // Having floatHit alone means the character is already submerged and suffocating normally.
+                val needResubmerge = if (isFirstStage) {
+                    sLocked || wRes.diveHit != null
+                } else {
+                    sLocked || wRes.diveHit != null || wRes.floatHit != null
+                }
+                if (needResubmerge) {
                     log("[DIVE] recheck ${elapsedS}s triggered resubmerge sprint=$sLocked dive=${wRes.diveHit != null} float=${wRes.floatHit != null}")
-                    unlockSprintAndVerify(jc, blRoi)
+                    unlockSprintAndVerify(jc, blRoi, fastPixelFirst = false)
                     val rm = pressDiveTarget(wRes.diveHit, wRes.floatHit)
                     log("[DIVE] resubmerge hold via $rm")
                     hasSig = false
@@ -2474,7 +2561,12 @@ class NativeBotEngine(
                 log("[WARN] diving timeout 110s -> DETECT")
                 return BotState.DETECT
             }
-            sleepCancelable(if (elapsed < 25_000L) DIVE_EARLY_POLL_MS else DIVE_IDLE_POLL_MS)
+            val pollMs = when {
+                elapsed < 25_000L -> DIVE_EARLY_POLL_MS
+                elapsed < 45_000L -> DIVE_IDLE_POLL_MS
+                else -> DIVE_LATE_POLL_MS
+            }
+            sleepCancelable(pollMs)
         }
         return BotState.DETECT
     }
@@ -2528,7 +2620,7 @@ class NativeBotEngine(
                         if (bestSc != null || hasScoreAnchor) {
                             var stable = false
                             for (attempt in 1..2) {
-                                sleepCancelable(600L)
+                                sleepCancelable(380L)
                                 if (shouldStop()) break
                                 val f2 = capture() ?: break
                                 val infoRes2 = ocrDetect(f2, scoreRoi, maxSideLen = scoreMaxSide, upscaleForLowRes = false)
@@ -2565,9 +2657,12 @@ class NativeBotEngine(
                 }
                 tip("结算: ${btn.label}")
                 clickMatch(btn, maxOffset = 8, clickTime = 70)
+                // Give the settlement page transition time to settle so we don't re-OCR the old page
+                sleepCancelable(480L)
             } else if (findMatch(botRes, SHARE_KEYWORDS) != null) {
                 idleTicks = 0
                 dismissShareRankingOverlay(frame)
+                sleepCancelable(280L)
             } else {
                 val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
                 if (isLobbyScreen(tlRes, frame)) {
@@ -2575,7 +2670,7 @@ class NativeBotEngine(
                     return BotState.LOBBY
                 }
                 idleTicks++
-                if (idleTicks >= 4) {
+                if (idleTicks >= 2) {
                     idleTicks = 0
                     val popRes = ocrDetect(frame, popupRoi, maxSideLen = 640, upscaleForLowRes = true)
                     val popBtn = findMatch(popRes, "继续")
@@ -2610,12 +2705,34 @@ class NativeBotEngine(
         private const val MATCH_POLL_MS = 1500L
         private const val SPAWN_POLL_MS = 1600L
         private const val FLY_POLL_MS = 1500L
-        private const val DIVE_HOLD_MS = 2300
-        private const val DIVE_IDLE_POLL_MS = 3000L
+        private const val FLY_FAST_POLL_MS = 700L
+        private const val DIVE_HOLD_MS = 1850
+        private const val DIVE_IDLE_POLL_MS = 2800L
+        private const val DIVE_LATE_POLL_MS = 1200L
         private const val DIVE_EARLY_POLL_MS = 4500L
         private const val ROI_DIFF_THRESH = 2.2
-        private const val SETTLE_POLL_MS = 500L
-        private const val EXIT_PLANE_ANIM_WAIT_MS = 1500L
+        private const val SETTLE_POLL_MS = 320L
+        private const val EXIT_PLANE_ANIM_WAIT_MS = 1000L
+
+        internal fun computeWaitAfterLeaveMs(
+            plan: JumpPlan?,
+            hadLeaveBeforeMap: Boolean,
+            elapsedSinceMapMs: Long
+        ): Long {
+            if (plan == null) return 0L
+            val vPlane = if (plan.vPlane > 0.0) plan.vPlane else 4.6
+            val rawWaitDist = max(0.0, plan.sStar - plan.sNow)
+            val compensatedDist = if (hadLeaveBeforeMap && elapsedSinceMapMs > 0L) {
+                max(0.0, rawWaitDist - (elapsedSinceMapMs / 1000.0) * vPlane)
+            } else {
+                rawWaitDist
+            }
+            return if (compensatedDist > 6.0) {
+                min(62_000L, ((compensatedDist / vPlane) * 1000.0).roundToInt().toLong())
+            } else {
+                0L
+            }
+        }
         private const val DEFAULT_PX_PER_DEG_RATIO = 0.00144
         private const val SPRINT_CYCLE_MS = 2000
         private const val INIT_STARTUP_GRACE_MS = 800L

@@ -119,7 +119,8 @@ class VisionAndPlannerTest {
     fun mapProfileDetectionPrioritizesErangel() {
         val erangel = FlightPlanner.detectMapProfileFromText("滑雪场 军事基地 P城")
         assertEquals("ERANGEL", erangel.name)
-        assertEquals(44.0, erangel.maxGlidePx, 1e-6)
+        assertEquals(48.0, erangel.maxGlidePx, 1e-6)
+        assertEquals(26.0, erangel.maxDiveGlidePx, 1e-6)
         assertEquals("NUSA", FlightPlanner.detectMapProfileFromText("粉红沙滩 蓝海湾").name)
         assertEquals("LIVIK", FlightPlanner.detectMapProfileFromText("冰港 米德斯坦").name)
         assertEquals("SANHOK", FlightPlanner.detectMapProfileFromText("天堂度假村 派南").name)
@@ -238,7 +239,7 @@ class VisionAndPlannerTest {
     fun jumpPlannerVerticalDiveAndFullGlideWithErangelCap() {
         val size = 320
         val erangel = FlightPlanner.MAP_PROFILES.getValue("ERANGEL")
-        assertEquals(44.0, erangel.maxGlidePx, 1e-6)
+        assertEquals(48.0, erangel.maxGlidePx, 1e-6)
 
         // Case 1: A_VERTICAL_DIVE when flight path starts and drifts over deep water
         val allWater = ByteArray(size * size) { ON }
@@ -257,33 +258,33 @@ class VisionAndPlannerTest {
         val vertPlan = FlightPlanner.planMinTimeWaterJump(allWater, size, flWater, erangel)
         assertEquals("A_VERTICAL_DIVE", vertPlan.mode)
         assertEquals(30.0, vertPlan.sStar, 1e-6)
+        assertEquals(0.0, vertPlan.diveAfterSec, 1e-6)
         assertEquals(24.0, vertPlan.tAir, 1e-6)
         assertEquals(24.0, vertPlan.tTotal, 1e-6)
 
-        // Case 2: C_FULL_GLIDE across a narrow north-south land strip — heading south-east turn adds extraTurnDrift
+        // Case 2: C_FULL_GLIDE across a land strip beyond maxDiveGlidePx=26px
         val deepWater = ByteArray(size * size) { ON }
         for (y in 80..240) {
             for (x in 0 until size) {
                 deepWater[y * size + x] = OFF
             }
         }
-        // Flight line travels west->east inside northern edge of land strip at y=108
-        // Best ray from y=108 goes straight north (0 deg), relTurn = -90 deg -> extraTurnDrift = 3.0 px
+        // Flight line travels west->east inside northern edge of land strip at y=112 (32px from sea)
         val flCoast = FlightPlanner.FlightLineInfo(
-            pStart = Pair(20.0, 108.0),
-            pEnd = Pair(280.0, 108.0),
+            pStart = Pair(20.0, 112.0),
+            pEnd = Pair(280.0, 112.0),
             uVec = Pair(1.0, 0.0),
             L = 260.0,
             headingDeg = 90.0,
-            planePt = Pair(40.0, 108.0),
+            planePt = Pair(40.0, 112.0),
             sNow = 20.0,
-            edgeA = Pair(0.0, 108.0),
-            edgeB = Pair(319.0, 108.0),
+            edgeA = Pair(0.0, 112.0),
+            edgeB = Pair(319.0, 112.0),
             redPx = 220
         )
         val glidePlan = FlightPlanner.planMinTimeWaterJump(deepWater, size, flCoast, erangel)
         assertEquals("C_FULL_GLIDE", glidePlan.mode)
-        // Discrete step=1.5px + 3px wide-bucket ties 0°..15° on flat shoreline (15° wins on oblique rawSpan), matching easypubgmv2.js
+        assertEquals(-1.0, glidePlan.diveAfterSec, 1e-6)
         assertTrue("target=${glidePlan.targetHeadingDeg}", abs(VisionPrimitives.wrap180(glidePlan.targetHeadingDeg - 0.0)) <= 15.0)
 
         val expectedExtra = (abs(VisionPrimitives.wrap180(glidePlan.targetHeadingDeg - 90.0)) / 180.0) * 6.0
@@ -292,10 +293,97 @@ class VisionAndPlannerTest {
         assertEquals(expectedTAir, glidePlan.tAir, 1e-6)
         assertTrue(glidePlan.tAir > erangel.glideBaseTime)
 
-        // Verify steep penalty beyond ERANGEL maxGlidePx=44.0 vs 50.0
-        val t44 = FlightPlanner.calcGlideAirTime(44.0, erangel)
+        // Verify steep penalty beyond ERANGEL maxGlidePx=48.0
         val t48 = FlightPlanner.calcGlideAirTime(48.0, erangel)
-        assertEquals(16.0, t48 - t44, 1e-6) // 4.0 * (48 - 44)
+        val t52 = FlightPlanner.calcGlideAirTime(52.0, erangel)
+        assertEquals(16.0, t52 - t48, 1e-6) // 4.0 * (52 - 48)
+    }
+
+    @Test
+    fun glideThenDiveSelectedForNearCoastAndFallsBackWhenNarrowSea() {
+        val size = 320
+        val erangel = FlightPlanner.MAP_PROFILES.getValue("ERANGEL")
+
+        // Wide open sea on top [0..79], land [80..240]
+        val wideSea = ByteArray(size * size) { ON }
+        for (y in 80..240) {
+            for (x in 0 until size) wideSea[y * size + x] = OFF
+        }
+        // Flight line at y=94 (14px from deep sea, openSeaSpan ~80px >= 18px) -> B_GLIDE_THEN_DIVE
+        val flNear = FlightPlanner.FlightLineInfo(
+            pStart = Pair(20.0, 94.0),
+            pEnd = Pair(280.0, 94.0),
+            uVec = Pair(1.0, 0.0),
+            L = 260.0,
+            headingDeg = 90.0,
+            planePt = Pair(40.0, 94.0),
+            sNow = 20.0,
+            edgeA = Pair(0.0, 94.0),
+            edgeB = Pair(319.0, 94.0),
+            redPx = 220
+        )
+        val hybridPlan = FlightPlanner.planMinTimeWaterJump(wideSea, size, flNear, erangel)
+        assertEquals("B_GLIDE_THEN_DIVE", hybridPlan.mode)
+        assertTrue("diveAfter=${hybridPlan.diveAfterSec}", hybridPlan.diveAfterSec in 10.0..20.0)
+        assertTrue("hybrid tAir=${hybridPlan.tAir} should beat full glide", hybridPlan.tAir < erangel.glideBaseTime)
+
+        // Narrow sea strip only [0..10] (openSeaSpan <= 11px < 18px) -> must NOT dive early, fallback C_FULL_GLIDE
+        val narrowSea = ByteArray(size * size) { OFF }
+        for (y in 0..10) {
+            for (x in 0 until size) narrowSea[y * size + x] = ON
+        }
+        val flNarrow = FlightPlanner.FlightLineInfo(
+            pStart = Pair(20.0, 22.0),
+            pEnd = Pair(280.0, 22.0),
+            uVec = Pair(1.0, 0.0),
+            L = 260.0,
+            headingDeg = 90.0,
+            planePt = Pair(40.0, 22.0),
+            sNow = 20.0,
+            edgeA = Pair(0.0, 22.0),
+            edgeB = Pair(319.0, 22.0),
+            redPx = 220
+        )
+        val narrowPlan = FlightPlanner.planMinTimeWaterJump(narrowSea, size, flNarrow, erangel)
+        assertEquals("C_FULL_GLIDE", narrowPlan.mode)
+        assertEquals(-1.0, narrowPlan.diveAfterSec, 1e-6)
+    }
+
+    @Test
+    fun earliestLeaveEstimateAndWaitCompensation() {
+        // Pre-leave map capture shifts search start past the no-jump edge segment
+        assertEquals(22.0, FlightPlanner.estimateEarliestLeaveS(275.0, 0.0, false), 1e-6)
+        assertEquals(30.0, FlightPlanner.estimateEarliestLeaveS(275.0, 30.0, false), 1e-6)
+        assertEquals(16.0, FlightPlanner.estimateEarliestLeaveS(200.0, 0.0, false), 1e-6)
+        assertEquals(5.0, FlightPlanner.estimateEarliestLeaveS(275.0, 5.0, true), 1e-6)
+
+        val samplePlan = FlightPlanner.JumpPlan(
+            sNow = 22.0,
+            sStar = 68.0,
+            sEff = 82.0,
+            jumpPt = 0 to 0,
+            effPt = 0 to 0,
+            waterPt = 0.0 to 0.0,
+            distPx = 10.0,
+            effDistPx = 10.0,
+            clearDistPx = 10.0,
+            openSeaSpan = 40.0,
+            tWait = 10.0,
+            tAir = 32.0,
+            tTotal = 42.0,
+            mode = "B_GLIDE_THEN_DIVE",
+            targetHeadingDeg = 90.0,
+            planeHeadingDeg = 90.0,
+            relTurnDeg = 0.0,
+            vPlane = 4.6,
+            diveAfterSec = 11.0
+        )
+        // Pre-leave: wait distance is sStar - sNow = 46px / 4.6 = 10000ms (not 68/4.6 = 14783ms!)
+        assertEquals(10_000L, NativeBotEngine.computeWaitAfterLeaveMs(samplePlan, false, 3_000L))
+        // Post-leave: deducts 2000ms elapsed since map capture -> 8000ms remaining
+        assertEquals(8_000L, NativeBotEngine.computeWaitAfterLeaveMs(samplePlan, true, 2_000L))
+        // Small remaining distance (<= 6px) jumps immediately
+        assertEquals(0L, NativeBotEngine.computeWaitAfterLeaveMs(samplePlan.copy(sStar = 27.0), false, 0L))
     }
 
     @Test

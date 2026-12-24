@@ -31,7 +31,8 @@ object FlightPlanner {
         val driftPx: Double,
         val maxGlidePx: Double,
         val vertAirTime: Double,
-        val glideBaseTime: Double
+        val glideBaseTime: Double,
+        val maxDiveGlidePx: Double = 26.0
     )
 
     data class FlightLineInfo(
@@ -83,17 +84,20 @@ object FlightPlanner {
         val targetHeadingDeg: Double,
         val planeHeadingDeg: Double,
         val relTurnDeg: Double,
-        val vPlane: Double
+        val vPlane: Double,
+        val diveAfterSec: Double = -1.0
     )
 
-    // ERANGEL uses conservative maxGlidePx=44.0 to avoid coastal land landings on low FPS.
+    // ERANGEL uses maxGlidePx=48.0 (1200m, ~300m safety margin below max glide) and
+    // supports B_GLIDE_THEN_DIVE (up to 26px / 650m) so near-coast jumps dive fast into sea
+    // instead of floating 50s in full-glide.
     val MAP_PROFILES: Map<String, MapProfile> = linkedMapOf(
-        "ERANGEL" to MapProfile("ERANGEL", 4.5, 14.0, 44.0, 24.0, 32.0),
-        "NUSA" to MapProfile("NUSA", 10.5, 30.0, 140.0, 17.0, 24.0),
-        "LIVIK" to MapProfile("LIVIK", 8.5, 24.0, 100.0, 20.0, 28.0),
-        "SANHOK" to MapProfile("SANHOK", 6.5, 18.0, 80.0, 22.0, 30.0),
-        "KARAKIN" to MapProfile("KARAKIN", 8.5, 24.0, 100.0, 20.0, 28.0),
-        "VIKENDI" to MapProfile("VIKENDI", 5.5, 16.0, 70.0, 23.0, 31.0)
+        "ERANGEL" to MapProfile("ERANGEL", 4.6, 14.0, 48.0, 24.0, 42.0, 26.0),
+        "NUSA" to MapProfile("NUSA", 10.5, 30.0, 140.0, 17.0, 24.0, 45.0),
+        "LIVIK" to MapProfile("LIVIK", 8.5, 24.0, 100.0, 20.0, 28.0, 36.0),
+        "SANHOK" to MapProfile("SANHOK", 6.5, 18.0, 80.0, 22.0, 30.0, 32.0),
+        "KARAKIN" to MapProfile("KARAKIN", 8.5, 24.0, 100.0, 20.0, 28.0, 36.0),
+        "VIKENDI" to MapProfile("VIKENDI", 5.5, 16.0, 70.0, 23.0, 34.0, 28.0)
     )
 
     private val ERANGEL_RE = Regex("军事基地|核电站|战地医院|天文台|G港|P城|R城|Y城|Z城|S城|M城|N港|G镇|渔村|矿场|洋房|研究所|废墟|靶场|船坞|监狱|防空洞|农场")
@@ -779,6 +783,27 @@ object FlightPlanner {
         )
     }
 
+    internal const val GLIDE_THEN_DIVE_MIN_OPEN_SEA_PX = 18.0
+    internal const val GLIDE_THEN_DIVE_SPEED_PX_PER_SEC = 1.35
+    internal const val GLIDE_THEN_DIVE_SAFETY_PX = 5.0
+
+    internal fun calcGlideThenDiveSec(dGlide: Double): Double =
+        clamp((dGlide + GLIDE_THEN_DIVE_SAFETY_PX) / GLIDE_THEN_DIVE_SPEED_PX_PER_SEC, 4.0, 22.0)
+
+    internal fun calcGlideThenDiveAirTime(dGlide: Double, profile: MapProfile): Double {
+        val glideSec = calcGlideThenDiveSec(dGlide)
+        return profile.vertAirTime + 0.55 * glideSec
+    }
+
+    internal fun estimateEarliestLeaveS(flightLength: Double, rawSNow: Double, hadLeaveBeforeMap: Boolean): Double {
+        val safeRaw = max(0.0, rawSNow)
+        if (hadLeaveBeforeMap) return safeRaw
+        // Before LEAVE appears, pStart sits near the outer ocean edge; plane travels ~8% (up to 22px)
+        // along the red line before the jump button activates.
+        val minLeaveFloor = min(flightLength * 0.08, 22.0)
+        return min(flightLength * 0.85, max(safeRaw, minLeaveFloor))
+    }
+
     internal fun calcGlideAirTime(dGlide: Double, profile: MapProfile): Double {
         val maxGlide = if (profile.maxGlidePx > 0.0) profile.maxGlidePx else 60.0
         val base = if (profile.glideBaseTime > 0.0) profile.glideBaseTime else 32.0
@@ -825,6 +850,7 @@ object FlightPlanner {
         var bestTAir = Double.POSITIVE_INFINITY
         var bestTTotal = Double.POSITIVE_INFINITY
         var bestMode = "C_FULL_GLIDE"
+        var bestDiveAfterSec = -1.0
         var bestRay: OpenSeaRay? = null
         var hasBest = false
 
@@ -848,7 +874,15 @@ object FlightPlanner {
             val isVert = (d == 0.0 && dEff == 0.0 && dEffExtra == 0.0)
 
             if (hasBest) {
-                val lbAir = if (isVert) vertAirTime else calcGlideAirTime(max(d, max(0.0, dEff - 2.0)), profile)
+                val lbDist = max(d, max(0.0, dEff - 2.0))
+                val lbAir = when {
+                    isVert -> vertAirTime
+                    lbDist <= profile.maxDiveGlidePx -> min(
+                        calcGlideThenDiveAirTime(lbDist, profile),
+                        calcGlideAirTime(lbDist, profile)
+                    )
+                    else -> calcGlideAirTime(lbDist, profile)
+                }
                 if (tWait + lbAir >= bestTTotal) {
                     s += 3.0
                     continue
@@ -861,16 +895,37 @@ object FlightPlanner {
 
             val mode: String
             val tAir: Double
+            val diveAfterSec: Double
             if (isVert) {
                 mode = "A_VERTICAL_DIVE"
                 tAir = vertAirTime
+                diveAfterSec = 0.0
             } else {
-                mode = "C_FULL_GLIDE"
                 val extraTurnDrift = if (effRay != null) {
                     (abs(wrap180(effRay.thetaDeg - flInfo.headingDeg)) / 180.0) * 6.0
                 } else 0.0
                 val dGlide = max(d, effClearDist + extraTurnDrift)
-                tAir = calcGlideAirTime(dGlide, profile)
+                val fullAir = calcGlideAirTime(dGlide, profile)
+                if (effRay != null &&
+                    dGlide <= profile.maxDiveGlidePx &&
+                    openSeaSpan >= GLIDE_THEN_DIVE_MIN_OPEN_SEA_PX
+                ) {
+                    val diveSec = calcGlideThenDiveSec(dGlide)
+                    val hybridAir = calcGlideThenDiveAirTime(dGlide, profile)
+                    if (hybridAir < fullAir) {
+                        mode = "B_GLIDE_THEN_DIVE"
+                        tAir = hybridAir
+                        diveAfterSec = diveSec
+                    } else {
+                        mode = "C_FULL_GLIDE"
+                        tAir = fullAir
+                        diveAfterSec = -1.0
+                    }
+                } else {
+                    mode = "C_FULL_GLIDE"
+                    tAir = fullAir
+                    diveAfterSec = -1.0
+                }
             }
 
             val tTotal = tWait + tAir
@@ -888,6 +943,7 @@ object FlightPlanner {
                 bestTAir = tAir
                 bestTTotal = tTotal
                 bestMode = mode
+                bestDiveAfterSec = diveAfterSec
                 bestRay = effRay
             }
             s += 3.0
@@ -949,7 +1005,8 @@ object FlightPlanner {
             targetHeadingDeg = targetHeadingDeg,
             planeHeadingDeg = flInfo.headingDeg,
             relTurnDeg = wrap180(targetHeadingDeg - flInfo.headingDeg),
-            vPlane = vPlane
+            vPlane = vPlane,
+            diveAfterSec = bestDiveAfterSec
         )
     }
 }
