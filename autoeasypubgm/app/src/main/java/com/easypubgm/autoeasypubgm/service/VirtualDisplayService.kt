@@ -322,6 +322,11 @@ class VirtualDisplayService : Service() {
                             listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
                         )
                     }
+                    runCatching {
+                        r.client.unfreezePackages(
+                            listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                        )
+                    }
                 }
                 appendLog("已豁免后台冻结 (self/AutoJS6/RapidOCR/PUBGM)")
                 lastWhitelistRefreshAt = System.currentTimeMillis()
@@ -404,6 +409,11 @@ class VirtualDisplayService : Service() {
         _state.update { it.copy(scriptPaused = false, errorText = "") }
         serviceScope.launch(Dispatchers.IO) {
             try {
+                runCatching {
+                    client.unfreezePackages(
+                        listOf(packageName, AppConfig.AUTOJS_PKG, AppConfig.RAPIDOCR_PKG, AppConfig.PUBGM_PKG)
+                    )
+                }
                 AutoJsLauncher.prepareAndLaunch(
                     context = this@VirtualDisplayService,
                     daemon = client,

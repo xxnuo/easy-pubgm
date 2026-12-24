@@ -1070,12 +1070,21 @@ public class DisplayDaemonCore {
                         "      if [ -n \"$cg\" ] && [ -f \"/sys/fs/cgroup${cg}/cgroup.freeze\" ] && [ \"$(cat \"/sys/fs/cgroup${cg}/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
                         "        echo 0 > \"/sys/fs/cgroup${cg}/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
                         "      fi; " +
-                        "      if [ -n \"$uid\" ] && [ -f \"/sys/fs/cgroup/uid_${uid}/cgroup.freeze\" ] && [ \"$(cat \"/sys/fs/cgroup/uid_${uid}/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
-                        "        echo 0 > \"/sys/fs/cgroup/uid_${uid}/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "      if [ -n \"$uid\" ]; then " +
+                        "        for ubase in \"/sys/fs/cgroup/uid_${uid}\" \"/sys/fs/cgroup/apps/uid_${uid}\"; do " +
+                        "          if [ -f \"$ubase/cgroup.freeze\" ] && [ \"$(cat \"$ubase/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
+                        "            echo 0 > \"$ubase/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "          fi; " +
+                        "          for pfreeze in \"$ubase\"/pid_*/cgroup.freeze; do " +
+                        "            if [ -f \"$pfreeze\" ] && [ \"$(cat \"$pfreeze\" 2>/dev/null)\" = \"1\" ]; then " +
+                        "              echo 0 > \"$pfreeze\" 2>/dev/null && thawed=$((thawed+1)); " +
+                        "            fi; " +
+                        "          done; " +
+                        "        done; " +
                         "      fi; " +
                         "      if [ -n \"$cg\" ]; then " +
                         "        parent=\"/sys/fs/cgroup${cg%/*}\"; " +
-                        "        case \"$parent\" in /sys/fs/cgroup/uid_*) " +
+                        "        case \"$parent\" in */uid_*) " +
                         "          if [ -f \"$parent/cgroup.freeze\" ] && [ \"$(cat \"$parent/cgroup.freeze\" 2>/dev/null)\" = \"1\" ]; then " +
                         "            echo 0 > \"$parent/cgroup.freeze\" 2>/dev/null && thawed=$((thawed+1)); " +
                         "          fi ;; " +
