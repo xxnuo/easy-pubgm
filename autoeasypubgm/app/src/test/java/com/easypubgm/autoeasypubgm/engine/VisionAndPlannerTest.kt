@@ -324,8 +324,36 @@ class VisionAndPlannerTest {
         )
         val hybridPlan = FlightPlanner.planMinTimeWaterJump(wideSea, size, flNear, erangel)
         assertEquals("B_GLIDE_THEN_DIVE", hybridPlan.mode)
-        assertTrue("diveAfter=${hybridPlan.diveAfterSec}", hybridPlan.diveAfterSec in 10.0..20.0)
+        assertTrue("diveAfter=${hybridPlan.diveAfterSec}", hybridPlan.diveAfterSec in 12.0..22.0)
         assertTrue("hybrid tAir=${hybridPlan.tAir} should beat full glide", hybridPlan.tAir < erangel.glideBaseTime)
+
+        // Long wait (>10s) must NOT select B_GLIDE_THEN_DIVE due to open-loop vPlane drift risk
+        val farCoast = ByteArray(size * size) { OFF }
+        for (y in 0..79) {
+            for (x in 140 until size) farCoast[y * size + x] = ON
+        }
+        val flLongWait = FlightPlanner.FlightLineInfo(
+            pStart = Pair(20.0, 94.0),
+            pEnd = Pair(280.0, 94.0),
+            uVec = Pair(1.0, 0.0),
+            L = 260.0,
+            headingDeg = 90.0,
+            planePt = Pair(20.0, 94.0),
+            sNow = 0.0,
+            edgeA = Pair(0.0, 94.0),
+            edgeB = Pair(319.0, 94.0),
+            redPx = 220
+        )
+        val longWaitPlan = FlightPlanner.planMinTimeWaterJump(farCoast, size, flLongWait, erangel)
+        assertTrue("tWait=${longWaitPlan.tWait} should be >10s", longWaitPlan.tWait > 10.0)
+        assertEquals("C_FULL_GLIDE", longWaitPlan.mode)
+        assertEquals(-1.0, longWaitPlan.diveAfterSec, 1e-6)
+
+        // Land-check thresholds must sit safely past open-parachute glide times
+        assertEquals(38_000L, NativeBotEngine.landCheckThresholdMs("A_VERTICAL_DIVE"))
+        assertEquals(52_000L, NativeBotEngine.landCheckThresholdMs("B_GLIDE_THEN_DIVE"))
+        assertEquals(62_000L, NativeBotEngine.landCheckThresholdMs("C_FULL_GLIDE"))
+        assertEquals(62_000L, NativeBotEngine.landCheckThresholdMs(null))
 
         // Narrow sea strip only [0..10] (openSeaSpan <= 11px < 18px) -> must NOT dive early, fallback C_FULL_GLIDE
         val narrowSea = ByteArray(size * size) { OFF }

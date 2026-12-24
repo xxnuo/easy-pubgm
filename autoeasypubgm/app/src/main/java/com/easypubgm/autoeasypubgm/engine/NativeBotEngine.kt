@@ -77,9 +77,11 @@ class NativeBotEngine(
     private var scoreRecordedForMatch: Boolean = false
     private var levelRecordedForMatch: Boolean = false
     private var startupGraceDone: Boolean = false
-    private var lobbySetupDone: Boolean = false
+    private var fpsSetupDone: Boolean = false
+    private var mapSetupDone: Boolean = false
     private var unknownDetectTicks: Int = 0
     private var activityPopupClicks: Int = 0
+    private var groundStreak: Int = 0
     private var hasActiveMatch: Boolean = false
     private var lastTipText: String = ""
 
@@ -95,9 +97,11 @@ class NativeBotEngine(
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
         startupGraceDone = false
-        lobbySetupDone = false
+        fpsSetupDone = false
+        mapSetupDone = false
         unknownDetectTicks = 0
         activityPopupClicks = 0
+        groundStreak = 0
         hasActiveMatch = false
         lastTipText = ""
 
@@ -1200,6 +1204,85 @@ class NativeBotEngine(
         return null
     }
 
+    private fun findCancelFollowButton(frame: FrameBuffer): OcrBox? {
+        return findMatch(
+            ocrDetect(frame, frame.normRect(0.0, 0.35, 0.38, 0.55), maxSideLen = 640, upscaleForLowRes = true),
+            "取消跟随"
+        ) ?: findMatch(
+            ocrDetect(frame, frame.normRect(0.62, 0.35, 0.38, 0.55), maxSideLen = 640, upscaleForLowRes = true),
+            "取消跟随"
+        )
+    }
+
+    private fun quitMatchToLobby(): Boolean {
+        stopSprintThread()
+        tip("落陆地，退出本局重开")
+        log("[GROUND] confirmed on land, quitting match to lobby")
+        val returnRoi = normRect(0.02, 0.85, 0.26, 0.14)
+        val confirmRoi = normRect(0.25, 0.30, 0.50, 0.50)
+
+        for (attempt in 0..1) {
+            if (shouldStop()) return false
+            val frame = capture() ?: return false
+            var retBtn = findMatch(ocrDetect(frame, returnRoi, maxSideLen = 640, upscaleForLowRes = true), "返回大厅")
+
+            if (retBtn == null) {
+                val gearX = if (attempt == 0) {
+                    val mmLeft = resolveMinimapLeftX(frame)
+                    clamp(mmLeft - screenW * 0.032, screenW * 0.62, screenW * 0.76)
+                } else {
+                    screenW * 0.690
+                }
+                val gearY = screenH * 0.062
+                log("[GROUND] opening in-game settings gear at (${gearX.roundToInt()},${gearY.roundToInt()}) attempt=${attempt + 1}")
+                clickPoint(gearX, gearY, maxOffset = 4, clickTime = 70)
+                sleepCancelable(650L)
+
+                val sFrame = capture() ?: continue
+                retBtn = findMatch(ocrDetect(sFrame, returnRoi, maxSideLen = 640, upscaleForLowRes = true), "返回大厅")
+                if (retBtn == null) {
+                    val topRes = ocrDetect(sFrame, sFrame.normRect(0.04, 0.02, 0.94, 0.22), maxSideLen = 960)
+                    if (findMatch(topRes, "高频设置|基础设置|云端方案管理|辅助瞄准") != null) {
+                        // Settings is open, use bottom-left fallback coordinate for 返回大厅
+                        clickNormalized(0.110, 0.935, maxOffset = 4, clickTime = 70)
+                    } else {
+                        continue
+                    }
+                } else {
+                    clickMatch(retBtn, maxOffset = 6, clickTime = 70)
+                }
+            } else {
+                clickMatch(retBtn, maxOffset = 6, clickTime = 70)
+            }
+
+            sleepCancelable(650L)
+            val cFrame = capture() ?: continue
+            val cRes = ocrDetect(cFrame, confirmRoi, maxSideLen = 640, upscaleForLowRes = true)
+            val isExitApp = findMatch(cRes, "退出游戏|离开游戏") != null
+            val okBtn = findMatch(cRes, "确定")
+            if (!isExitApp && okBtn != null) {
+                log("[GROUND] confirming quit match dialog at (${okBtn.cx},${okBtn.cy})")
+                clickMatch(okBtn, maxOffset = 6, clickTime = 70)
+                hasActiveMatch = false
+                groundStreak = 0
+                activePlan = null
+                sleepCancelable(1500L)
+                return true
+            }
+            if (!isExitApp && findMatch(cRes, "退出本局|逃跑|返回大厅") != null) {
+                log("[GROUND] confirming quit match dialog via fallback coord")
+                clickNormalized(0.572, 0.708, maxOffset = 5, clickTime = 70)
+                hasActiveMatch = false
+                groundStreak = 0
+                activePlan = null
+                sleepCancelable(1500L)
+                return true
+            }
+        }
+        log("[WARN] quitMatchToLobby did not see confirmation dialog")
+        return false
+    }
+
     private fun isLobbyScreen(topLeftResults: List<OcrBox>, frame: FrameBuffer?): Boolean {
         val startBtn = findMatch(topLeftResults, "开始游戏") ?: return false
         if (findMatch(topLeftResults, "匹配中") != null) return false
@@ -1244,7 +1327,8 @@ class NativeBotEngine(
         val popRes = ocrDetect(frame, frame.normRect(0.22, 0.28, 0.56, 0.55), maxSideLen = 640, upscaleForLowRes = true)
         val confirmBtn = findMatch(popRes, "确定")
         val cancelBtn = findMatch(popRes, "取消")
-        val isExitGamePrompt = findMatch(popRes, "退出游戏|离开游戏|确认退出") != null
+        val isExitMatchPrompt = findMatch(popRes, "退出本局|逃跑") != null
+        val isExitGamePrompt = !isExitMatchPrompt && findMatch(popRes, "退出游戏|离开游戏|确认退出") != null
         if (isExitGamePrompt && cancelBtn != null) {
             activityPopupClicks = 0
             tip("取消退出游戏弹窗")
@@ -1253,17 +1337,25 @@ class NativeBotEngine(
             return BotState.DETECT
         }
         val isReconnectPrompt = findMatch(popRes, "重新进入竞赛|重新连接|重连|重新进入") != null
+        if (isReconnectPrompt && cancelBtn != null) {
+            activityPopupClicks = 0
+            tip("放弃残局重连，直接开新局")
+            clickMatch(cancelBtn, maxOffset = 6, clickTime = 70)
+            log("[STARTUP] declined reconnect modal via 取消 to start fresh match")
+            hasActiveMatch = false
+            return BotState.DETECT
+        }
         val centerBright = if (cancelBtn != null && confirmBtn != null) {
             frame.isRegionBright(frame.normRect(0.32, 0.30, 0.36, 0.32), 170)
         } else {
             0.0
         }
-        if (!isExitGamePrompt && confirmBtn != null && (isReconnectPrompt || (cancelBtn != null && centerBright > 0.4))) {
+        if (!isExitGamePrompt && confirmBtn != null && (isReconnectPrompt || isExitMatchPrompt || (cancelBtn != null && centerBright > 0.4))) {
             activityPopupClicks = 0
             tip("处理弹窗: ${confirmBtn.label}")
             clickMatch(confirmBtn, maxOffset = 6, clickTime = 70)
-            log("[STARTUP] dismissed foreground modal: ${confirmBtn.label} reconnect=$isReconnectPrompt centerBright=${fmt(centerBright, 2)}")
-            return if (isReconnectPrompt || !hasActiveMatch) BotState.DETECT else BotState.SETTLEMENT
+            log("[STARTUP] dismissed foreground modal: ${confirmBtn.label} reconnect=$isReconnectPrompt exitMatch=$isExitMatchPrompt centerBright=${fmt(centerBright, 2)}")
+            return if (isReconnectPrompt || isExitMatchPrompt || !hasActiveMatch) BotState.DETECT else BotState.SETTLEMENT
         }
 
         // 2. Left side of share ranking bar (right 0.35..1.0 was already checked by handleDetect's botRes)
@@ -1526,17 +1618,60 @@ class NativeBotEngine(
             }
         }
 
+        // Ensure ONLY "经典海岛" is checked in the 2x3 multi-select map grid
+        data class MapSlot(val tag: String, val x0: Double, val x1: Double, val y0: Double, val y1: Double) {
+            val cx: Double get() = (x0 + x1) * 0.5
+            val cy: Double get() = (y0 + y1) * 0.5
+            fun cornerRect(f: FrameBuffer): IntRect = f.normRect(x0, y0, 0.042, 0.082)
+        }
+        val mapSlots = listOf(
+            MapSlot("r0c0", 0.547, 0.748, 0.080, 0.320),
+            MapSlot("r0c1", 0.753, 0.955, 0.080, 0.320),
+            MapSlot("r1c0", 0.547, 0.748, 0.335, 0.575),
+            MapSlot("r1c1", 0.753, 0.955, 0.335, 0.575),
+            MapSlot("r2c0", 0.547, 0.748, 0.590, 0.830),
+            MapSlot("r2c1", 0.753, 0.955, 0.590, 0.830)
+        )
+
+        var erangelSlotIdx = 1 // Default r0c1 (top-right card)
         var erangelHit: OcrBox? = null
         capture()?.let { mapFrame ->
             val mapRes = ocrDetect(mapFrame, mapFrame.normRect(0.52, 0.08, 0.46, 0.80), maxSideLen = 960, upscaleForLowRes = true)
             erangelHit = findMatch(mapRes, "经典海岛", exact = true) ?: findMatch(mapRes, "经典海岛")
+            erangelHit?.let { hit ->
+                val nx = hit.cx.toDouble() / screenW
+                val ny = hit.cy.toDouble() / screenH
+                val matchedIdx = mapSlots.indexOfFirst { nx in (it.x0 - 0.03)..(it.x1 + 0.03) && ny in (it.y0 - 0.03)..(it.y1 + 0.03) }
+                if (matchedIdx >= 0) erangelSlotIdx = matchedIdx
+            }
+            // Step A: check 经典海岛 first ONLY if it isn't already checked (avoids unchecking it!)
+            val erSlot = mapSlots[erangelSlotIdx]
+            val erYellow = mapFrame.countYellowRatio(erSlot.cornerRect(mapFrame))
+            if (erYellow < 0.10) {
+                if (erangelHit != null) {
+                    clickMatch(erangelHit, maxOffset = 6, clickTime = 65)
+                } else {
+                    clickNormalized(erSlot.cx, erSlot.cy, maxOffset = 6, clickTime = 65)
+                }
+                log("[SETUP] selected 经典海岛 slot=${erSlot.tag} prevYellow=${fmt(erYellow, 3)}")
+                sleepCancelable(450L)
+            } else {
+                log("[SETUP] 经典海岛 already checked slot=${erSlot.tag} yellow=${fmt(erYellow, 3)}")
+            }
         }
-        if (erangelHit != null) {
-            clickMatch(erangelHit, maxOffset = 6, clickTime = 65)
-        } else {
-            clickNormalized(0.850, 0.230, maxOffset = 6, clickTime = 65)
+
+        // Step B: uncheck any OTHER checked map cards (e.g. 冰雪新疆:阿勒泰-海岛 in r0c0)
+        capture()?.let { uFrame ->
+            for ((idx, slot) in mapSlots.withIndex()) {
+                if (idx == erangelSlotIdx || shouldStop()) continue
+                val yRatio = uFrame.countYellowRatio(slot.cornerRect(uFrame))
+                if (yRatio >= 0.10) {
+                    clickNormalized(slot.cx, slot.cy, maxOffset = 6, clickTime = 65)
+                    log("[SETUP] unchecked other map slot=${slot.tag} yellow=${fmt(yRatio, 3)}")
+                    sleepCancelable(400L)
+                }
+            }
         }
-        sleepCancelable(450L)
 
         var needSquad4 = false
         capture()?.let { sqFrame ->
@@ -1554,41 +1689,45 @@ class NativeBotEngine(
         }
 
         var autoMatchOff = false
-        for (at in 0..1) {
+        for (at in 0..2) {
             if (shouldStop()) return
             val aFrame = capture() ?: break
             val amRes = ocrDetect(aFrame, aFrame.normRect(0.60, 0.00, 0.25, 0.10), maxSideLen = 640, upscaleForLowRes = true)
             val matchHit = findMatch(amRes, "自动匹配队友")
-            val boxW = (screenW * 0.026).roundToInt()
+            val boxW = (screenW * 0.028).roundToInt()
             val boxRect = if (matchHit != null) {
                 IntRect(
                     x = max(0, matchHit.left - boxW),
                     y = max(0, (matchHit.top - screenH * 0.012).roundToInt()),
                     w = max(4, boxW),
-                    h = max(4, (screenH * 0.050).roundToInt())
+                    h = max(4, (screenH * 0.052).roundToInt())
                 )
             } else {
                 IntRect(
-                    x = (screenW * 0.675).roundToInt(),
+                    x = (screenW * 0.680).roundToInt(),
                     y = (screenH * 0.015).roundToInt(),
-                    w = max(4, (screenW * 0.025).roundToInt()),
-                    h = max(4, (screenH * 0.050).roundToInt())
+                    w = max(4, (screenW * 0.030).roundToInt()),
+                    h = max(4, (screenH * 0.052).roundToInt())
                 )
             }
             val ratio = aFrame.countYellowRatio(boxRect)
-            if (ratio >= 0.015) {
-                val tx = if (matchHit != null) {
+            if (ratio >= 0.012) {
+                val tx = if (at == 0 && matchHit != null) {
                     (boxRect.x + boxRect.w * 0.5).coerceAtLeast(4.0)
                 } else {
-                    screenW * 0.688
+                    screenW * 0.695
                 }
-                val ty = matchHit?.cy?.toDouble() ?: (screenH * 0.042)
-                clickPoint(tx, ty, maxOffset = 3, clickTime = 65)
+                val ty = if (at == 0 && matchHit != null) {
+                    matchHit.cy.toDouble()
+                } else {
+                    screenH * 0.040
+                }
+                clickPoint(tx, ty, maxOffset = 2, clickTime = 65)
                 log("[SETUP] toggled auto-match off try=${at + 1} yellow=${fmt(ratio, 3)} pt=(${tx.roundToInt()},${ty.roundToInt()})")
                 sleepCancelable(550L)
             } else {
                 autoMatchOff = true
-                if (at == 0) log("[SETUP] auto-match already off yellow=${fmt(ratio, 3)}")
+                log("[SETUP] auto-match off confirmed try=${at + 1} yellow=${fmt(ratio, 3)}")
                 break
             }
         }
@@ -1610,6 +1749,7 @@ class NativeBotEngine(
         }
 
         if (autoMatchOff) {
+            mapSetupDone = true
             log("[SETUP] classic Erangel 4-player + auto-match off confirmed")
         } else {
             log("[WARN] classic Erangel setup finished, auto-match off unconfirmed")
@@ -1617,20 +1757,24 @@ class NativeBotEngine(
     }
 
     private fun runLobbyStartupSetup() {
-        if (currentSettings()?.autoLobbySetupEnabled != true || lobbySetupDone) return
-        lobbySetupDone = true
-        try {
-            ensureLowestFrameRate()
-        } catch (t: Throwable) {
-            log("[WARN] ensureLowestFrameRate failed: ${t.message}")
-            waitBackToCleanLobby(2)
+        if (currentSettings()?.autoLobbySetupEnabled != true) return
+        if (!fpsSetupDone) {
+            fpsSetupDone = true
+            try {
+                ensureLowestFrameRate()
+            } catch (t: Throwable) {
+                log("[WARN] ensureLowestFrameRate failed: ${t.message}")
+                waitBackToCleanLobby(2)
+            }
         }
         if (shouldStop()) return
-        try {
-            ensureClassicErangelSoloSquad()
-        } catch (t: Throwable) {
-            log("[WARN] ensureClassicErangelSoloSquad failed: ${t.message}")
-            waitBackToCleanLobby(2)
+        if (!mapSetupDone) {
+            try {
+                ensureClassicErangelSoloSquad()
+            } catch (t: Throwable) {
+                log("[WARN] ensureClassicErangelSoloSquad failed: ${t.message}")
+                waitBackToCleanLobby(2)
+            }
         }
     }
 
@@ -1741,6 +1885,7 @@ class NativeBotEngine(
         if (findTopLeftHudMatch(tlRes, "舱内") != null) {
             unknownDetectTicks = 0
             activityPopupClicks = 0
+            groundStreak = 0
             log("[STATE] DETECT -> ON_PLANE (${nowMs() - t0}ms)")
             return BotState.ON_PLANE
         }
@@ -1748,19 +1893,34 @@ class NativeBotEngine(
             unknownDetectTicks = 0
             activityPopupClicks = 0
             val midCabinRes = ocrDetect(frame, frame.normRect(0.15, 0.30, 0.40, 0.25), maxSideLen = 640, upscaleForLowRes = true)
-            if (findMatch(midCabinRes, "舱内") != null || findLeaveButton(frame, false) != null) {
-                log("[STATE] DETECT -> ON_PLANE (${nowMs() - t0}ms)")
+            val followBtn = findCancelFollowButton(frame)
+            if (findMatch(midCabinRes, "舱内") != null || findLeaveButton(frame, false) != null || followBtn != null) {
+                groundStreak = 0
+                if (followBtn != null) {
+                    clickMatch(followBtn, maxOffset = 6, clickTime = 70)
+                    log("[STATE] DETECT cancelled teammate follow -> ON_PLANE")
+                    sleepCancelable(250L)
+                } else {
+                    log("[STATE] DETECT -> ON_PLANE (${nowMs() - t0}ms)")
+                }
                 return BotState.ON_PLANE
             }
             if (hasPositiveAirborneHud(frame)) {
+                groundStreak = 0
                 log("[STATE] DETECT -> FLYING (${nowMs() - t0}ms)")
                 return BotState.FLYING
             }
-            log("[STATE] DETECT: on ground (剩余 without 舱内/离开/airborne), waiting...")
-            tip("已在陆地存活，等待结算")
-            sleepCancelable(2000L)
+            groundStreak++
+            log("[STATE] DETECT: on ground streak=$groundStreak (剩余 without 舱内/离开/airborne)")
+            if (groundStreak >= 3) {
+                quitMatchToLobby()
+                return BotState.DETECT
+            }
+            tip("疑似落陆地，复核后退出重开")
+            sleepCancelable(1500L)
             return BotState.DETECT
         }
+        groundStreak = 0
         if (findTopLeftHudMatch(tlRes, "人数") != null) {
             unknownDetectTicks = 0
             activityPopupClicks = 0
@@ -1822,7 +1982,8 @@ class NativeBotEngine(
     }
 
     private fun handleLobby(): BotState {
-        if (currentSettings()?.autoLobbySetupEnabled == true && !lobbySetupDone) {
+        groundStreak = 0
+        if (currentSettings()?.autoLobbySetupEnabled == true && (!fpsSetupDone || !mapSetupDone)) {
             runLobbyStartupSetup()
             sleepCancelable(300L)
         }
@@ -2233,13 +2394,7 @@ class NativeBotEngine(
                 }
             } else if (firstLeaveAt == 0L && (pollIdx % 4) == 2) {
                 // If auto-match somehow paired teammates, cancel follow so LEAVE appears immediately
-                val followHit = findMatch(
-                    ocrDetect(jFrame, jFrame.normRect(0.0, 0.35, 0.38, 0.55), maxSideLen = 640, upscaleForLowRes = true),
-                    "取消跟随"
-                ) ?: findMatch(
-                    ocrDetect(jFrame, jFrame.normRect(0.62, 0.35, 0.38, 0.55), maxSideLen = 640, upscaleForLowRes = true),
-                    "取消跟随"
-                )
+                val followHit = findCancelFollowButton(jFrame)
                 if (followHit != null) {
                     tip("取消跟随队友")
                     clickMatch(followHit, maxOffset = 6, clickTime = 70)
@@ -2310,8 +2465,11 @@ class NativeBotEngine(
         var headingChecksDone = 0
         var nextHeadingCheckAt = 3_200L
         var botTick = 0
+        var landCheckTick = 0
+        var landedOnGroundStreak = 0
         val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
+        val tlRoi = normRect(0.0, 0.0, 0.34, 0.25)
 
         try {
             while (!shouldStop()) {
@@ -2331,6 +2489,29 @@ class NativeBotEngine(
                     if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅") != null) {
                         log("[FLY] settlement detected -> SETTLEMENT")
                         return BotState.SETTLEMENT
+                    }
+                }
+
+                // Early land-landing detection: only check AFTER parachute descent would have completed
+                // (during open-chute glide 30-55s, 海拔/千米/开伞 disappear even while still airborne!)
+                val landCheckAfterMs = landCheckThresholdMs(plan?.mode)
+                if (flyElapsed >= landCheckAfterMs && (landCheckTick++ % 2 == 0)) {
+                    val airborne = hasPositiveAirborneHud(frame)
+                    if (airborne) {
+                        landedOnGroundStreak = 0
+                    } else {
+                        val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
+                        if (findTopLeftHudMatch(tlRes, "剩余") != null) {
+                            landedOnGroundStreak++
+                            log("[FLY] possible land landing streak=$landedOnGroundStreak at ${fmt(flyElapsed / 1000.0, 1)}s (thresh=${landCheckAfterMs / 1000L}s)")
+                            if (landedOnGroundStreak >= 2) {
+                                stopSprintThread()
+                                quitMatchToLobby()
+                                return BotState.DETECT
+                            }
+                        } else {
+                            landedOnGroundStreak = 0
+                        }
                     }
                 }
 
@@ -2713,6 +2894,12 @@ class NativeBotEngine(
         private const val ROI_DIFF_THRESH = 2.2
         private const val SETTLE_POLL_MS = 320L
         private const val EXIT_PLANE_ANIM_WAIT_MS = 1000L
+
+        internal fun landCheckThresholdMs(planMode: String?): Long = when (planMode) {
+            "A_VERTICAL_DIVE" -> 38_000L
+            "B_GLIDE_THEN_DIVE" -> 52_000L
+            else -> 62_000L
+        }
 
         internal fun computeWaitAfterLeaveMs(
             plan: JumpPlan?,

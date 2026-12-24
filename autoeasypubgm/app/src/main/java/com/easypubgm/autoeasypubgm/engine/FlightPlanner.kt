@@ -785,7 +785,8 @@ object FlightPlanner {
 
     internal const val GLIDE_THEN_DIVE_MIN_OPEN_SEA_PX = 18.0
     internal const val GLIDE_THEN_DIVE_SPEED_PX_PER_SEC = 1.35
-    internal const val GLIDE_THEN_DIVE_SAFETY_PX = 5.0
+    internal const val GLIDE_THEN_DIVE_SAFETY_PX = 7.0
+    internal const val GLIDE_THEN_DIVE_MAX_WAIT_SEC = 10.0
 
     internal fun calcGlideThenDiveSec(dGlide: Double): Double =
         clamp((dGlide + GLIDE_THEN_DIVE_SAFETY_PX) / GLIDE_THEN_DIVE_SPEED_PX_PER_SEC, 4.0, 22.0)
@@ -877,7 +878,7 @@ object FlightPlanner {
                 val lbDist = max(d, max(0.0, dEff - 2.0))
                 val lbAir = when {
                     isVert -> vertAirTime
-                    lbDist <= profile.maxDiveGlidePx -> min(
+                    tWait <= GLIDE_THEN_DIVE_MAX_WAIT_SEC && lbDist <= profile.maxDiveGlidePx -> min(
                         calcGlideThenDiveAirTime(lbDist, profile),
                         calcGlideAirTime(lbDist, profile)
                     )
@@ -907,6 +908,7 @@ object FlightPlanner {
                 val dGlide = max(d, effClearDist + extraTurnDrift)
                 val fullAir = calcGlideAirTime(dGlide, profile)
                 if (effRay != null &&
+                    tWait <= GLIDE_THEN_DIVE_MAX_WAIT_SEC &&
                     dGlide <= profile.maxDiveGlidePx &&
                     openSeaSpan >= GLIDE_THEN_DIVE_MIN_OPEN_SEA_PX
                 ) {
