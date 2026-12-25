@@ -31,7 +31,10 @@ var CONFIG = {
     PROGRESS_STUCK_TIMEOUT_MS: 360000,
     STUCK_RECOVERY_COOLDOWN_MS: 180000,
     INIT_STARTUP_GRACE_MS: 800,
-    STARTUP_POPUP_DISMISS_ENABLED: true
+    STARTUP_POPUP_DISMISS_ENABLED: true,
+    STARTUP_LOBBY_SETUP_ENABLED: true,
+    STARTUP_SET_LOWEST_FPS: true,
+    STARTUP_SELECT_CLASSIC_ERANGEL_SOLO_SQUAD: true
 };
 
 var STATE = {
@@ -68,6 +71,8 @@ var RUNTIME = {
     window: null,
     lastTipText: '',
     startupGraceDone: false,
+    fpsSetupDone: false,
+    mapSetupDone: false,
     unknownDetectTicks: 0,
     activityPopupClicks: 0,
     overlayEscapeRound: 0,
@@ -1517,8 +1522,305 @@ function handleDetect() {
     }
 }
 
+function waitBackToCleanLobby(maxCloseTries) {
+    var tries = maxCloseTries || 2;
+    var tlRoi = normRegion(0.0, 0.0, 0.34, 0.36);
+    for (var i = 0; i <= tries; i++) {
+        var img = safeCapture();
+        if (img) {
+            try {
+                if (dismissBlackRoomInfoModalIfAny(img)) continue;
+                var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
+                if (isLobbyScreen(tlRes, img)) return true;
+            } finally {
+                safeRecycle(img);
+            }
+        }
+        if (i < tries) {
+            clickNormalized(0.946, 0.045, { maxOffset: 4, clickTime: 65 });
+            sleep(750);
+        }
+    }
+    return false;
+}
+
+function ensureLowestFrameRate() {
+    if (!CONFIG.STARTUP_SET_LOWEST_FPS) return;
+    tip('自动切换最低帧率');
+    var settingsHit = null;
+    for (var mt = 0; mt < 2; mt++) {
+        clickNormalized(0.940, 0.966, { maxOffset: 4, clickTime: 65 });
+        sleep(750);
+        var mImg = safeCapture();
+        if (mImg) {
+            try {
+                if (dismissBlackRoomInfoModalIfAny(mImg)) continue;
+                var drawerRes = detectText(mImg, { region: normRegion(0.70, 0.05, 0.30, 0.45), maxSideLen: 640, upscaleForLowRes: true });
+                settingsHit = findMatch(drawerRes, '设置');
+                if (settingsHit) break;
+            } finally { safeRecycle(mImg); }
+        }
+    }
+    if (settingsHit && settingsHit.bounds) clickMatch(settingsHit, { maxOffset: 5, clickTime: 65 });
+    else clickNormalized(0.905, 0.145, { maxOffset: 5, clickTime: 65 });
+    sleep(900);
+
+    var gfxHit = null;
+    var inSettings = false;
+    var sImg = safeCapture();
+    if (sImg) {
+        try {
+            var sideRes = detectText(sImg, { region: normRegion(0.87, 0.06, 0.13, 0.70), maxSideLen: 640, upscaleForLowRes: true });
+            gfxHit = findMatch(sideRes, '画面');
+            inSettings = !!(gfxHit || findMatch(sideRes, '基础'));
+        } finally { safeRecycle(sImg); }
+    }
+    if (!inSettings) {
+        waitBackToCleanLobby(2);
+        return;
+    }
+    if (gfxHit && gfxHit.bounds) clickMatch(gfxHit, { maxOffset: 5, clickTime: 65 });
+    else clickNormalized(0.930, 0.280, { maxOffset: 5, clickTime: 65 });
+    sleep(750);
+
+    var inGraphics = false;
+    var lowHit = null;
+    var gImg = safeCapture();
+    if (gImg) {
+        try {
+            var hdrRes = detectText(gImg, { region: normRegion(0.04, 0.12, 0.55, 0.45), maxSideLen: 640, upscaleForLowRes: true });
+            var fpsLabel = findMatch(hdrRes, '帧数设置');
+            inGraphics = !!(fpsLabel || findMatch(hdrRes, '画面品质'));
+            if (inGraphics) {
+                var rowY = (fpsLabel && fpsLabel.bounds) ? clamp(fpsLabel.bounds.bottom / SCREEN.H, 0.30, 0.50) : 0.40;
+                var lowRes = detectText(gImg, { region: normRegion(0.04, rowY, 0.26, 0.14), maxSideLen: 640, upscaleForLowRes: true });
+                lowHit = findMatch(lowRes, '低', { exact: true });
+            }
+        } finally { safeRecycle(gImg); }
+    }
+    if (lowHit && lowHit.bounds) clickMatch(lowHit, { maxOffset: 4, clickTime: 65 });
+    else if (inGraphics) clickNormalized(0.098, 0.470, { maxOffset: 4, clickTime: 65 });
+    else { waitBackToCleanLobby(2); return; }
+    sleep(550);
+
+    var cImg = safeCapture();
+    if (cImg) {
+        try {
+            var cOk = findMatch(detectText(cImg, { region: normRegion(0.25, 0.35, 0.50, 0.40), maxSideLen: 640, upscaleForLowRes: true }), '确定');
+            if (cOk) { clickMatch(cOk, { maxOffset: 5, clickTime: 65 }); sleep(400); }
+        } finally { safeRecycle(cImg); }
+    }
+    clickNormalized(0.946, 0.045, { maxOffset: 4, clickTime: 65 });
+    sleep(750);
+    waitBackToCleanLobby(1);
+}
+
+function ensureClassicErangelSoloSquad() {
+    if (!CONFIG.STARTUP_SELECT_CLASSIC_ERANGEL_SOLO_SQUAD) return;
+    tip('选择经典海岛四人关匹配');
+
+    var entered = false;
+    var classicBtn = null;
+    for (var ot = 0; ot < 2; ot++) {
+        clickNormalized(0.110, 0.190, { maxOffset: 6, clickTime: 65 });
+        sleep(950);
+        var mImg = safeCapture();
+        if (mImg) {
+            try {
+                if (dismissBlackRoomInfoModalIfAny(mImg)) continue;
+                var leftRes = detectText(mImg, { region: normRegion(0.02, 0.12, 0.32, 0.35), maxSideLen: 640, upscaleForLowRes: true });
+                classicBtn = findMatch(leftRes, '经典吃鸡');
+                var topRes = detectText(mImg, { region: normRegion(0.55, 0.00, 0.35, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+                if (classicBtn || findMatch(topRes, '自动匹配队友')) {
+                    entered = true;
+                    break;
+                }
+                var tabRes = detectText(mImg, { region: normRegion(0.02, 0.00, 0.35, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+                var peaceTab = findMatch(tabRes, '和平精英');
+                if (peaceTab) {
+                    clickMatch(peaceTab, { maxOffset: 5, clickTime: 65 });
+                    sleep(600);
+                    entered = true;
+                    break;
+                }
+            } finally { safeRecycle(mImg); }
+        }
+    }
+    if (!entered) {
+        log('[SETUP] map selector did not open, returning to lobby');
+        waitBackToCleanLobby(1);
+        return;
+    }
+
+    if (classicBtn && classicBtn.bounds) clickMatch(classicBtn, { maxOffset: 5, clickTime: 65 });
+    else clickNormalized(0.115, 0.255, { maxOffset: 5, clickTime: 65 });
+    sleep(650);
+
+    // 2x3 网格强制单选「经典海岛」（小黑屋保持匹配不切排位，取消勾选其他主题海岛）
+    var mapSlots = [
+        { tag: 'r0c0', x0: 0.547, x1: 0.748, y0: 0.080, y1: 0.320 },
+        { tag: 'r0c1', x0: 0.753, x1: 0.955, y0: 0.080, y1: 0.320 },
+        { tag: 'r1c0', x0: 0.547, x1: 0.748, y0: 0.335, y1: 0.575 },
+        { tag: 'r1c1', x0: 0.753, x1: 0.955, y0: 0.335, y1: 0.575 },
+        { tag: 'r2c0', x0: 0.547, x1: 0.748, y0: 0.590, y1: 0.830 },
+        { tag: 'r2c1', x0: 0.753, x1: 0.955, y0: 0.590, y1: 0.830 }
+    ];
+    var erangelSlotIdx = 1;
+    var erangelHit = null;
+    var needSelectErangel = false;
+    var erPrevYellow = 0;
+    var mapImg = safeCapture();
+    if (mapImg) {
+        try {
+            var mapRes = detectText(mapImg, { region: normRegion(0.52, 0.08, 0.46, 0.80), maxSideLen: 960, upscaleForLowRes: true });
+            erangelHit = findMatch(mapRes, '经典海岛', { exact: true }) || findMatch(mapRes, '经典海岛');
+            if (erangelHit && erangelHit.bounds) {
+                var hnx = ((erangelHit.bounds.left + erangelHit.bounds.right) * 0.5) / SCREEN.W;
+                var hny = ((erangelHit.bounds.top + erangelHit.bounds.bottom) * 0.5) / SCREEN.H;
+                for (var si = 0; si < mapSlots.length; si++) {
+                    var ms = mapSlots[si];
+                    if (hnx >= ms.x0 - 0.03 && hnx <= ms.x1 + 0.03 && hny >= ms.y0 - 0.03 && hny <= ms.y1 + 0.03) {
+                        erangelSlotIdx = si;
+                        break;
+                    }
+                }
+            }
+            var erSlot = mapSlots[erangelSlotIdx];
+            erPrevYellow = countYellowRatioInRect(mapImg, normRegion(erSlot.x0, erSlot.y0, 0.042, 0.082));
+            needSelectErangel = erPrevYellow < 0.10;
+        } finally { safeRecycle(mapImg); }
+    }
+    if (needSelectErangel) {
+        var erS = mapSlots[erangelSlotIdx];
+        if (erangelHit && erangelHit.bounds) clickMatch(erangelHit, { maxOffset: 6, clickTime: 65 });
+        else clickNormalized((erS.x0 + erS.x1) * 0.5, (erS.y0 + erS.y1) * 0.5, { maxOffset: 6, clickTime: 65 });
+        log('[SETUP] selected 经典海岛 slot=' + erS.tag + ' prevYellow=' + erPrevYellow.toFixed(3));
+        sleep(450);
+    }
+
+    var uImg = safeCapture();
+    if (uImg) {
+        var uncheckList = [];
+        try {
+            for (var ui = 0; ui < mapSlots.length; ui++) {
+                if (ui === erangelSlotIdx) continue;
+                var sl = mapSlots[ui];
+                var yr = countYellowRatioInRect(uImg, normRegion(sl.x0, sl.y0, 0.042, 0.082));
+                if (yr >= 0.10) uncheckList.push({ slot: sl, ratio: yr });
+            }
+        } finally { safeRecycle(uImg); }
+        for (var uk = 0; uk < uncheckList.length && !RUNTIME.exiting; uk++) {
+            var uItem = uncheckList[uk];
+            clickNormalized((uItem.slot.x0 + uItem.slot.x1) * 0.5, (uItem.slot.y0 + uItem.slot.y1) * 0.5, { maxOffset: 6, clickTime: 65 });
+            log('[SETUP] unchecked other map slot=' + uItem.slot.tag + ' yellow=' + uItem.ratio.toFixed(3));
+            sleep(400);
+        }
+    }
+
+    var needSquad4 = false;
+    var sqImg = safeCapture();
+    if (sqImg) {
+        try {
+            var sqRes = detectText(sqImg, { region: normRegion(0.76, 0.00, 0.18, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+            needSquad4 = !findMatch(sqRes, '四人|4人');
+        } finally { safeRecycle(sqImg); }
+    }
+    if (needSquad4) {
+        clickNormalized(0.862, 0.042, { maxOffset: 4, clickTime: 65 });
+        sleep(550);
+        clickNormalized(0.869, 0.309, { maxOffset: 4, clickTime: 65 });
+        sleep(450);
+        clickNormalized(0.862, 0.042, { maxOffset: 4, clickTime: 65 });
+        sleep(400);
+        log('[SETUP] selected 4-player squad');
+    }
+
+    var autoMatchOff = false;
+    for (var at = 0; at < 3; at++) {
+        if (RUNTIME.exiting) return;
+        var aImg = safeCapture();
+        if (!aImg) break;
+        var needToggle = false;
+        var clickPt = null;
+        var ratio = 0;
+        try {
+            var amRes = detectText(aImg, { region: normRegion(0.60, 0.00, 0.25, 0.10), maxSideLen: 640, upscaleForLowRes: true });
+            var matchHit = findMatch(amRes, '自动匹配队友');
+            var boxW = Math.round(SCREEN.W * 0.028);
+            var boxRect = (matchHit && matchHit.bounds)
+                ? [
+                    Math.max(0, Math.floor(matchHit.bounds.left - boxW)),
+                    Math.max(0, Math.floor(matchHit.bounds.top - SCREEN.H * 0.012)),
+                    Math.max(4, boxW),
+                    Math.max(4, Math.round(SCREEN.H * 0.052))
+                ]
+                : [
+                    Math.round(SCREEN.W * 0.680),
+                    Math.round(SCREEN.H * 0.015),
+                    Math.max(4, Math.round(SCREEN.W * 0.030)),
+                    Math.max(4, Math.round(SCREEN.H * 0.052))
+                ];
+            ratio = countYellowRatioInRect(aImg, boxRect);
+            if (ratio >= 0.012) {
+                needToggle = true;
+                var tx = (at === 0 && matchHit && matchHit.bounds)
+                    ? Math.max(4, Math.round(boxRect[0] + boxRect[2] * 0.5))
+                    : Math.round(SCREEN.W * 0.695);
+                var ty = (at === 0 && matchHit && matchHit.bounds)
+                    ? Math.round((matchHit.bounds.top + matchHit.bounds.bottom) * 0.5)
+                    : Math.round(SCREEN.H * 0.040);
+                clickPt = { x: tx, y: ty };
+            } else {
+                autoMatchOff = true;
+            }
+        } finally { safeRecycle(aImg); }
+        if (!needToggle) {
+            log('[SETUP] auto-match off confirmed (try=' + (at + 1) + ', yellow=' + ratio.toFixed(3) + ')');
+            break;
+        }
+        clickPoint(clickPt.x, clickPt.y, { maxOffset: 2, clickTime: 65 });
+        log('[SETUP] toggled auto-match off (try=' + (at + 1) + ', yellow=' + ratio.toFixed(3) + ')');
+        sleep(550);
+    }
+
+    var cfHit = null;
+    var fImg = safeCapture();
+    if (fImg) {
+        try {
+            cfHit = findMatch(detectText(fImg, { region: normRegion(0.80, 0.86, 0.19, 0.13), maxSideLen: 640, upscaleForLowRes: true }), '确定');
+        } finally { safeRecycle(fImg); }
+    }
+    if (cfHit && cfHit.bounds) clickMatch(cfHit, { maxOffset: 5, clickTime: 65 });
+    else clickNormalized(0.900, 0.938, { maxOffset: 5, clickTime: 65 });
+    sleep(850);
+    if (!waitBackToCleanLobby(1)) {
+        clickNormalized(0.946, 0.042, { maxOffset: 4, clickTime: 65 });
+        sleep(600);
+    }
+
+    if (autoMatchOff) {
+        RUNTIME.mapSetupDone = true;
+        log('[SETUP] classic Erangel 4-player + auto-match off confirmed');
+    } else {
+        log('[WARN] classic Erangel setup finished, auto-match off unconfirmed');
+    }
+}
+
+function runLobbyStartupSetup() {
+    if (!CONFIG.STARTUP_LOBBY_SETUP_ENABLED) return;
+    if (!RUNTIME.fpsSetupDone) {
+        RUNTIME.fpsSetupDone = true;
+        try { ensureLowestFrameRate(); } catch (e1) { waitBackToCleanLobby(2); }
+    }
+    if (RUNTIME.exiting) return;
+    if (!RUNTIME.mapSetupDone) {
+        try { ensureClassicErangelSoloSquad(); } catch (e2) { waitBackToCleanLobby(2); }
+    }
+}
+
 function handleLobby() {
     finalizeMatchAliveClock();
+    runLobbyStartupSetup();
     tip('准备开始小黑屋匹配');
     var img = safeCapture();
     if (!img) {

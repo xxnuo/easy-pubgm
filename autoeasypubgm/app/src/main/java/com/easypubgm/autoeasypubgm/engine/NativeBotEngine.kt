@@ -1919,7 +1919,7 @@ class NativeBotEngine(
         waitBackToCleanLobby(1)
     }
 
-    private fun ensureClassicErangelSoloSquad() {
+    private fun ensureClassicErangelSoloSquad(switchToRanked: Boolean = true) {
         tip("选择经典海岛四人关匹配")
         var entered = false
         var classicBtn: OcrBox? = null
@@ -1928,6 +1928,7 @@ class NativeBotEngine(
             clickNormalized(0.110, 0.190, maxOffset = 6, clickTime = 65)
             sleepCancelable(950L)
             val mFrame = capture() ?: continue
+            if (dismissBlackRoomInfoModalIfAny(mFrame)) continue
             val leftRes = ocrDetect(mFrame, mFrame.normRect(0.02, 0.12, 0.32, 0.35), maxSideLen = 640, upscaleForLowRes = true)
             classicBtn = findMatch(leftRes, "经典吃鸡")
             val topRes = ocrDetect(mFrame, mFrame.normRect(0.55, 0.00, 0.35, 0.10), maxSideLen = 640, upscaleForLowRes = true)
@@ -1957,13 +1958,15 @@ class NativeBotEngine(
         }
         sleepCancelable(650L)
 
-        capture()?.let { rFrame ->
-            val swRes = ocrDetect(rFrame, rFrame.normRect(0.50, 0.00, 0.20, 0.10), maxSideLen = 640, upscaleForLowRes = true)
-            val swRank = findMatch(swRes, "切换经典排位")
-            if (swRank != null) {
-                clickMatch(swRank, maxOffset = 4, clickTime = 65)
-                sleepCancelable(600L)
-                log("[SETUP] switched to classic ranked mode")
+        if (switchToRanked) {
+            capture()?.let { rFrame ->
+                val swRes = ocrDetect(rFrame, rFrame.normRect(0.50, 0.00, 0.20, 0.10), maxSideLen = 640, upscaleForLowRes = true)
+                val swRank = findMatch(swRes, "切换经典排位")
+                if (swRank != null) {
+                    clickMatch(swRank, maxOffset = 4, clickTime = 65)
+                    sleepCancelable(600L)
+                    log("[SETUP] switched to classic ranked mode")
+                }
             }
         }
 
@@ -2119,7 +2122,7 @@ class NativeBotEngine(
         if (shouldStop()) return
         if (!mapSetupDone) {
             try {
-                ensureClassicErangelSoloSquad()
+                ensureClassicErangelSoloSquad(switchToRanked = !isBlackRoomMode())
             } catch (t: Throwable) {
                 log("[WARN] ensureClassicErangelSoloSquad failed: ${t.message}")
                 waitBackToCleanLobby(2)
@@ -2347,18 +2350,8 @@ class NativeBotEngine(
         groundStreak = 0
         if (isBlackRoomMode()) {
             finalizeBlackRoomAliveClock()
-            // 小黑屋模式不改动系统锁定的匹配模式/选图，仅可选切低帧率
-            if (currentSettings()?.autoLobbySetupEnabled == true && !fpsSetupDone) {
-                fpsSetupDone = true
-                try {
-                    ensureLowestFrameRate()
-                } catch (t: Throwable) {
-                    log("[WARN] ensureLowestFrameRate failed: ${t.message}")
-                    waitBackToCleanLobby(2)
-                }
-                sleepCancelable(300L)
-            }
-        } else if (currentSettings()?.autoLobbySetupEnabled == true && (!fpsSetupDone || !mapSetupDone)) {
+        }
+        if (currentSettings()?.autoLobbySetupEnabled == true && (!fpsSetupDone || !mapSetupDone)) {
             runLobbyStartupSetup()
             sleepCancelable(300L)
         }

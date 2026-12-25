@@ -75,7 +75,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="10dp"
-                    android:text="小黑屋模式保持当前匹配不改图，跳伞入陆后持续移动、转向与跳跃防挂机"
+                    android:text="小黑屋模式自动单选经典海岛并关闭匹配队友，跳伞入陆后持续移动、转向与跳跃防挂机"
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
 
