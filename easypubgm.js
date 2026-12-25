@@ -4373,6 +4373,7 @@ function dismissShareRankingOverlay(img) {
 
 var SHARE_KEYWORDS = '保存至手机|和平营地|QQ空间|朋友圈|分享战绩';
 var SPAWN_BANNER_RE = /军事竞赛|距离.*开始|即将登机/;
+var BLACK_ROOM_INFO_RE = /小黑屋说明|已被移入小黑屋|因多次违规|匹配的玩家均为小黑屋|不计算积分和战绩|不触发晋级赛|可对队友造成伤害/;
 var CHAT_STRONG_RE = /吉事通|智能助手|AI助手|和平小助手|问问吉莉|随便聊聊|清空对话|开启新对话|新对话|快捷提问|输入消息|输入聊天内容|输入.*问题|按住说话|语音转文字|智能客服|人工客服|猜你想问/;
 var CHAT_SOFT_TOKENS = ['吉莉', '光子鸡', '机器人', '发送', '聊天', '回复', '提问', '对话', '助手', '说点什么', '语音输入', '换一换'];
 
@@ -4399,6 +4400,36 @@ function hasBottomWhiteYellowModal(img) {
     var leftBright = isRegionBright(img, normRegion(0.32, 0.82, 0.12, 0.16), 190);
     var rightYellow = countYellowRatioInRect(img, normRegion(0.57, 0.82, 0.12, 0.16));
     return leftBright >= 0.20 && rightYellow >= 0.15;
+}
+
+function hasCenterWhiteYellowOkModal(img) {
+    if (!img) return false;
+    var bodyBright = isRegionBright(img, normRegion(0.32, 0.26, 0.36, 0.38), 175);
+    var okYellow = countYellowRatioInRect(img, normRegion(0.45, 0.66, 0.10, 0.09));
+    return bodyBright >= 0.35 && okYellow >= 0.12;
+}
+
+function isBlackRoomInfoModal(boxes) {
+    if (!boxes || !boxes.length) return false;
+    var parts = [];
+    for (var i = 0; i < boxes.length; i++) {
+        if (boxes[i] && boxes[i].label) parts.push(boxes[i].label);
+    }
+    return BLACK_ROOM_INFO_RE.test(parts.join(' '));
+}
+
+function dismissBlackRoomInfoModalIfAny(img) {
+    if (!img || !hasCenterWhiteYellowOkModal(img)) return false;
+    var modalRes = detectText(img, { region: normRegion(0.28, 0.21, 0.44, 0.58), maxSideLen: 640, upscaleForLowRes: true });
+    if (!isBlackRoomInfoModal(modalRes)) return false;
+    var okBtn = findMatch(modalRes, '确定');
+    tip('关闭小黑屋说明弹窗');
+    if (okBtn) clickMatch(okBtn, { maxOffset: 6, clickTime: 70 });
+    else clickNormalized(0.500, 0.705, { maxOffset: 6, clickTime: 70 });
+    RUNTIME.activityPopupClicks = 0;
+    log('[STARTUP] dismissed black-room info modal');
+    sleep(450);
+    return true;
 }
 
 function isChatOrAssistantScreen(boxes) {
@@ -4613,9 +4644,17 @@ function dismissStartupOverlayIfAny(img, tlRes, bannerRes) {
     if (RUNTIME.detectStuckSinceMs === 0) RUNTIME.detectStuckSinceMs = nowMs();
 
     // 1. 前景模态弹窗优先（防止背景压暗的「立即前往」吞掉前景确认/取消弹窗）
-    var popRes = detectText(img, { region: normRegion(0.22, 0.28, 0.56, 0.55), maxSideLen: 640, upscaleForLowRes: true });
+    var popRes = detectText(img, { region: normRegion(0.22, 0.21, 0.56, 0.62), maxSideLen: 640, upscaleForLowRes: true });
     var confirmBtn = findMatch(popRes, '确定');
     var cancelBtn = findMatch(popRes, '取消');
+    if (isBlackRoomInfoModal(popRes)) {
+        RUNTIME.activityPopupClicks = 0;
+        tip('关闭小黑屋说明弹窗');
+        if (confirmBtn) clickMatch(confirmBtn, { maxOffset: 6, clickTime: 70 });
+        else clickNormalized(0.500, 0.705, { maxOffset: 6, clickTime: 70 });
+        log('[STARTUP] dismissed black-room info modal');
+        return 'DETECT';
+    }
     var isExitMatchPrompt = !!findMatch(popRes, '退出本局|逃跑');
     var isExitGamePrompt = !isExitMatchPrompt && !!findMatch(popRes, '退出游戏|离开游戏|确认退出');
     if (isExitGamePrompt && cancelBtn) {
@@ -5198,6 +5237,11 @@ function handleDetect() {
         var botRoi = normRegion(0.35, 0.85, 0.65, 0.15);
         var actRoi = normRegion(0.65, 0.50, 0.35, 0.45);
         var bannerRoi = normRegion(0.28, 0.00, 0.44, 0.20);
+
+        if (dismissBlackRoomInfoModalIfAny(img)) {
+            RUNTIME.unknownDetectTicks = 0;
+            return STATE.DETECT;
+        }
 
         // 1. 先查底部结算/分享条（低分 2x 上采样 + 聊天页排除与无进展乒乓保护）
         var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });

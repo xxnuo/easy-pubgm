@@ -936,6 +936,7 @@ function unlockSprintIfNeeded(jc) {
 // ============================================================================
 var SHARE_KEYWORDS = '保存至手机|和平营地|QQ空间|朋友圈|分享战绩';
 var SPAWN_BANNER_RE = /军事竞赛|距离.*开始|即将登机/;
+var BLACK_ROOM_INFO_RE = /小黑屋说明|已被移入小黑屋|因多次违规|匹配的玩家均为小黑屋|不计算积分和战绩|不触发晋级赛|可对队友造成伤害/;
 var CHAT_STRONG_RE = /吉事通|智能助手|AI助手|和平小助手|问问吉莉|随便聊聊|清空对话|开启新对话|新对话|快捷提问|输入消息|输入聊天内容|输入.*问题|按住说话|语音转文字|智能客服|人工客服|猜你想问/;
 var CHAT_SOFT_TOKENS = ['吉莉', '光子鸡', '机器人', '发送', '聊天', '回复', '提问', '对话', '助手', '说点什么', '语音输入', '换一换'];
 
@@ -977,6 +978,41 @@ function hasBottomWhiteYellowModal(img) {
     var leftBright = isRegionBright(img, normRegion(0.32, 0.82, 0.12, 0.16), 190);
     var rightYellow = countYellowRatioInRect(img, normRegion(0.57, 0.82, 0.12, 0.16));
     return leftBright >= 0.20 && rightYellow >= 0.15;
+}
+
+function hasCenterWhiteYellowOkModal(img) {
+    if (!img) return false;
+    var bodyBright = isRegionBright(img, normRegion(0.32, 0.26, 0.36, 0.38), 175);
+    var okYellow = countYellowRatioInRect(img, normRegion(0.45, 0.66, 0.10, 0.09));
+    return bodyBright >= 0.35 && okYellow >= 0.12;
+}
+
+function isBlackRoomInfoModal(boxes) {
+    if (!boxes || !boxes.length) return false;
+    var parts = [];
+    for (var i = 0; i < boxes.length; i++) {
+        if (boxes[i] && boxes[i].label) parts.push(boxes[i].label);
+    }
+    return BLACK_ROOM_INFO_RE.test(parts.join(' '));
+}
+
+function dismissBlackRoomInfoModalIfAny(img, skipPixelPrefilter) {
+    if (!img) return false;
+    if (!skipPixelPrefilter && !hasCenterWhiteYellowOkModal(img)) return false;
+    var modalRes = detectText(img, { region: normRegion(0.28, 0.21, 0.44, 0.58), maxSideLen: 640, upscaleForLowRes: true });
+    if (!isBlackRoomInfoModal(modalRes)) return false;
+    var okBtn = findMatch(modalRes, '确定');
+    tip('关闭小黑屋说明弹窗');
+    if (okBtn) {
+        clickMatch(okBtn, { maxOffset: 6, clickTime: 70 });
+        log('[BLACKROOM] dismissed info modal via 确定');
+    } else {
+        clickNormalized(0.500, 0.705, { maxOffset: 6, clickTime: 70 });
+        log('[BLACKROOM] dismissed info modal via fallback (0.500,0.705)');
+    }
+    RUNTIME.activityPopupClicks = 0;
+    sleep(450);
+    return true;
 }
 
 function isChatOrAssistantScreen(boxes) {
@@ -1217,9 +1253,17 @@ function dismissStartupOverlayIfAny(img, tlRes, bannerRes) {
     if (!CONFIG.STARTUP_POPUP_DISMISS_ENABLED || !img) return null;
     if (RUNTIME.detectStuckSinceMs === 0) RUNTIME.detectStuckSinceMs = nowMs();
 
-    var popRes = detectText(img, { region: normRegion(0.22, 0.28, 0.56, 0.55), maxSideLen: 640, upscaleForLowRes: true });
+    var popRes = detectText(img, { region: normRegion(0.22, 0.21, 0.56, 0.62), maxSideLen: 640, upscaleForLowRes: true });
     var confirmBtn = findMatch(popRes, '确定');
     var cancelBtn = findMatch(popRes, '取消');
+    if (isBlackRoomInfoModal(popRes)) {
+        RUNTIME.activityPopupClicks = 0;
+        tip('关闭小黑屋说明弹窗');
+        if (confirmBtn) clickMatch(confirmBtn, { maxOffset: 6, clickTime: 70 });
+        else clickNormalized(0.500, 0.705, { maxOffset: 6, clickTime: 70 });
+        log('[STARTUP] dismissed black-room info modal');
+        return 'DETECT';
+    }
     var isExitGamePrompt = !!findMatch(popRes, '退出游戏|离开游戏|确认退出');
     if (isExitGamePrompt && cancelBtn) {
         RUNTIME.activityPopupClicks = 0;
@@ -1360,6 +1404,11 @@ function handleDetect() {
         var botRoi = normRegion(0.35, 0.85, 0.65, 0.15);
         var bannerRoi = normRegion(0.28, 0.00, 0.44, 0.20);
 
+        if (dismissBlackRoomInfoModalIfAny(img)) {
+            RUNTIME.unknownDetectTicks = 0;
+            return STATE.DETECT;
+        }
+
         var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
         var strongSettle = findMatch(botRes, '返回大厅|退出观战');
         var softSettle = (!strongSettle && RUNTIME.settlementNoProgressRounds < 2)
@@ -1477,6 +1526,7 @@ function handleLobby() {
         return STATE.DETECT;
     }
     try {
+        if (dismissBlackRoomInfoModalIfAny(img)) return STATE.DETECT;
         var tlRes = detectText(img, { region: normRegion(0.0, 0.0, 0.34, 0.36), maxSideLen: 640, upscaleForLowRes: true });
         if (findMatch(tlRes, '匹配中')) {
             RUNTIME.hasActiveMatch = true;
@@ -1509,57 +1559,63 @@ function handleMatching() {
         var img = safeCapture();
         if (!img) { sleep(400); continue; }
         var nextState = null;
+        var dismissedModal = false;
         try {
-            var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
-            if (findTopLeftHudMatch(tlRes, '剩余|舱内|小黑屋')) {
-                nextState = STATE.ON_PLANE;
-            } else if (findTopLeftHudMatch(tlRes, '人数')) {
-                nextState = STATE.SPAWN_ISLAND;
+            if (dismissBlackRoomInfoModalIfAny(img)) {
+                dismissedModal = true;
             } else {
-                var startBtn = findMatch(tlRes, '开始游戏');
-                var matchingBtn = findMatch(tlRes, '匹配中');
-                if (startBtn && !matchingBtn) {
-                    inQueue = false;
-                    if (!isLobbyScreen(tlRes, img) || startClicks >= 3) {
-                        nextState = STATE.DETECT;
-                    } else {
-                        startClicks++;
-                        tip('重触开始游戏 (' + startClicks + '/3)');
-                        clickMatch(startBtn, { maxOffset: 8, clickTime: 70 });
-                        matchStartAt = nowMs();
-                        missedFrames = 0;
-                        sleep(1200);
-                    }
-                } else if (matchingBtn) {
-                    startClicks = 0;
-                    missedFrames = 0;
-                    RUNTIME.hasActiveMatch = true;
-                    if (!inQueue) markProgress();
-                    inQueue = true;
-                    if (nowMs() - matchStartAt > CONFIG.REMATCH_TIMEOUT_MS) {
-                        tip('匹配超时重排');
-                        clickMatch(matchingBtn, { maxOffset: 6, clickTime: 70 });
-                        sleep(500);
-                        var img2 = safeCapture();
-                        if (img2) {
-                            try {
-                                var s2 = findMatch(detectText(img2, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true }), '开始游戏');
-                                if (s2) clickMatch(s2, { maxOffset: 8, clickTime: 70 });
-                            } finally { safeRecycle(img2); }
-                        }
-                        matchStartAt = nowMs();
-                        inQueue = false;
-                        sleep(400);
-                    }
+                var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
+                if (findTopLeftHudMatch(tlRes, '剩余|舱内|小黑屋')) {
+                    nextState = STATE.ON_PLANE;
+                } else if (findTopLeftHudMatch(tlRes, '人数')) {
+                    nextState = STATE.SPAWN_ISLAND;
                 } else {
-                    inQueue = false;
-                    missedFrames++;
-                    if (missedFrames >= 8) nextState = STATE.DETECT;
+                    var startBtn = findMatch(tlRes, '开始游戏');
+                    var matchingBtn = findMatch(tlRes, '匹配中');
+                    if (startBtn && !matchingBtn) {
+                        inQueue = false;
+                        if (!isLobbyScreen(tlRes, img) || startClicks >= 3) {
+                            nextState = STATE.DETECT;
+                        } else {
+                            startClicks++;
+                            tip('重触开始游戏 (' + startClicks + '/3)');
+                            clickMatch(startBtn, { maxOffset: 8, clickTime: 70 });
+                            matchStartAt = nowMs();
+                            missedFrames = 0;
+                            sleep(1200);
+                        }
+                    } else if (matchingBtn) {
+                        startClicks = 0;
+                        missedFrames = 0;
+                        RUNTIME.hasActiveMatch = true;
+                        if (!inQueue) markProgress();
+                        inQueue = true;
+                        if (nowMs() - matchStartAt > CONFIG.REMATCH_TIMEOUT_MS) {
+                            tip('匹配超时重排');
+                            clickMatch(matchingBtn, { maxOffset: 6, clickTime: 70 });
+                            sleep(500);
+                            var img2 = safeCapture();
+                            if (img2) {
+                                try {
+                                    var s2 = findMatch(detectText(img2, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true }), '开始游戏');
+                                    if (s2) clickMatch(s2, { maxOffset: 8, clickTime: 70 });
+                                } finally { safeRecycle(img2); }
+                            }
+                            matchStartAt = nowMs();
+                            inQueue = false;
+                            sleep(400);
+                        }
+                    } else {
+                        inQueue = false;
+                        missedFrames++;
+                        if (missedFrames >= 8) nextState = STATE.DETECT;
+                    }
                 }
             }
         } finally {
             safeRecycle(img);
         }
+        if (dismissedModal) continue;
         if (nextState) return nextState;
         sleep(CONFIG.MATCH_POLL_MS);
     }
@@ -1582,19 +1638,25 @@ function handleSpawnIsland() {
         var img = safeCapture();
         if (!img) { sleep(500); continue; }
         var nextState = null;
+        var dismissedModal = false;
         try {
-            var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
-            if (findTopLeftHudMatch(tlRes, '剩余|舱内|小黑屋')) {
-                nextState = STATE.ON_PLANE;
-            } else if (isLobbyScreen(tlRes, img)) {
-                nextState = STATE.LOBBY;
-            } else if (!findMatch(tlRes, '人数')) {
-                var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
-                if (findMatch(botRes, '继续|返回大厅|退出观战')) nextState = STATE.SETTLEMENT;
+            if (dismissBlackRoomInfoModalIfAny(img)) {
+                dismissedModal = true;
+            } else {
+                var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
+                if (findTopLeftHudMatch(tlRes, '剩余|舱内|小黑屋')) {
+                    nextState = STATE.ON_PLANE;
+                } else if (isLobbyScreen(tlRes, img)) {
+                    nextState = STATE.LOBBY;
+                } else if (!findMatch(tlRes, '人数')) {
+                    var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
+                    if (findMatch(botRes, '继续|返回大厅|退出观战')) nextState = STATE.SETTLEMENT;
+                }
             }
         } finally {
             safeRecycle(img);
         }
+        if (dismissedModal) continue;
         if (nextState) return nextState;
 
         if (nowMs() - lastMicroMoveAt >= 9000) {
@@ -1623,54 +1685,60 @@ function handleOnPlane() {
         var img = safeCapture();
         if (!img) { sleep(250); continue; }
         var done = false;
+        var dismissedModal = false;
         try {
-            var leaveHit = findLeaveButton(img);
-            if (leaveHit) {
-                airborneStreak = 0;
-                if (firstLeaveAt === 0) {
-                    firstLeaveAt = nowMs();
-                    lastTipAt = firstLeaveAt;
-                    hardCap = Math.max(hardCap, firstLeaveAt + waitAfterLeaveMs + 12000);
-                    log('[PLANE] LEAVE appeared, waiting ' + (waitAfterLeaveMs / 1000.0).toFixed(1) + 's for inland drop');
-                    tip('等机 ' + (waitAfterLeaveMs / 1000.0).toFixed(1) + 's 后跳陆地');
-                } else if (nowMs() - lastTipAt >= 2000) {
-                    var rem = Math.max(0, waitAfterLeaveMs - (nowMs() - firstLeaveAt));
-                    if (rem > 0) {
-                        lastTipAt = nowMs();
-                        tip('等机 ' + (rem / 1000.0).toFixed(1) + 's 后跳陆地');
-                    }
-                }
-                if (nowMs() - firstLeaveAt >= waitAfterLeaveMs) {
-                    clickMatch(leaveHit, { maxOffset: 8, clickTime: 70 });
-                    sleep(240);
-                    var cImg = safeCapture();
-                    if (cImg) {
-                        try {
-                            var again = findLeaveButton(cImg);
-                            if (again) clickMatch(again, { maxOffset: 6, clickTime: 75 });
-                        } finally { safeRecycle(cImg); }
-                    }
-                    log('[PLANE] clicked LEAVE for inland drop');
-                    done = true;
-                }
-            } else if (firstLeaveAt === 0 && (pollIdx % 4) === 2) {
-                var followHit = findCancelFollowButton(img);
-                if (followHit) {
-                    tip('取消跟随队友');
-                    clickMatch(followHit, { maxOffset: 6, clickTime: 70 });
-                    sleep(300);
-                }
-            } else if ((pollIdx % 2) === 1) {
-                if (hasPositiveAirborneHud(img)) {
-                    airborneStreak++;
-                    if (airborneStreak >= 2) done = true;
-                } else {
+            if (dismissBlackRoomInfoModalIfAny(img)) {
+                dismissedModal = true;
+            } else {
+                var leaveHit = findLeaveButton(img);
+                if (leaveHit) {
                     airborneStreak = 0;
+                    if (firstLeaveAt === 0) {
+                        firstLeaveAt = nowMs();
+                        lastTipAt = firstLeaveAt;
+                        hardCap = Math.max(hardCap, firstLeaveAt + waitAfterLeaveMs + 12000);
+                        log('[PLANE] LEAVE appeared, waiting ' + (waitAfterLeaveMs / 1000.0).toFixed(1) + 's for inland drop');
+                        tip('等机 ' + (waitAfterLeaveMs / 1000.0).toFixed(1) + 's 后跳陆地');
+                    } else if (nowMs() - lastTipAt >= 2000) {
+                        var rem = Math.max(0, waitAfterLeaveMs - (nowMs() - firstLeaveAt));
+                        if (rem > 0) {
+                            lastTipAt = nowMs();
+                            tip('等机 ' + (rem / 1000.0).toFixed(1) + 's 后跳陆地');
+                        }
+                    }
+                    if (nowMs() - firstLeaveAt >= waitAfterLeaveMs) {
+                        clickMatch(leaveHit, { maxOffset: 8, clickTime: 70 });
+                        sleep(240);
+                        var cImg = safeCapture();
+                        if (cImg) {
+                            try {
+                                var again = findLeaveButton(cImg);
+                                if (again) clickMatch(again, { maxOffset: 6, clickTime: 75 });
+                            } finally { safeRecycle(cImg); }
+                        }
+                        log('[PLANE] clicked LEAVE for inland drop');
+                        done = true;
+                    }
+                } else if (firstLeaveAt === 0 && (pollIdx % 4) === 2) {
+                    var followHit = findCancelFollowButton(img);
+                    if (followHit) {
+                        tip('取消跟随队友');
+                        clickMatch(followHit, { maxOffset: 6, clickTime: 70 });
+                        sleep(300);
+                    }
+                } else if ((pollIdx % 2) === 1) {
+                    if (hasPositiveAirborneHud(img)) {
+                        airborneStreak++;
+                        if (airborneStreak >= 2) done = true;
+                    } else {
+                        airborneStreak = 0;
+                    }
                 }
             }
         } finally {
             safeRecycle(img);
         }
+        if (dismissedModal) continue;
         if (done) break;
         pollIdx++;
         sleep(250);
@@ -1708,28 +1776,33 @@ function handleFlying() {
         var img = safeCapture();
         if (!img) { sleep(400); continue; }
         var nextState = null;
+        var dismissedModal = false;
         try {
-            var wRes = detectWaterButtons(img);
-            if (wRes.diveHit || wRes.floatHit) {
-                log('[FLY] landed in water, switching to SURVIVING swim-back');
-                nextState = STATE.SURVIVING;
+            if (dismissBlackRoomInfoModalIfAny(img)) {
+                dismissedModal = true;
             } else {
-                var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
-                if (findMatch(botRes, '继续|分享名次|退出观战|返回大厅')) {
-                    nextState = STATE.SETTLEMENT;
-                } else if (elapsed >= CONFIG.FLY_LAND_CHECK_AFTER_MS) {
-                    if (hasPositiveAirborneHud(img)) {
-                        landedStreak = 0;
-                    } else {
-                        var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
-                        if (findTopLeftHudMatch(tlRes, '剩余|小黑屋')) {
-                            landedStreak++;
-                            if (landedStreak >= 2) {
-                                log('[FLY] landed safely in ' + (elapsed / 1000.0).toFixed(1) + 's -> SURVIVING');
-                                nextState = STATE.SURVIVING;
+                var wRes = detectWaterButtons(img);
+                if (wRes.diveHit || wRes.floatHit) {
+                    log('[FLY] landed in water, switching to SURVIVING swim-back');
+                    nextState = STATE.SURVIVING;
+                } else {
+                    var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
+                    if (findMatch(botRes, '继续|分享名次|退出观战|返回大厅')) {
+                        nextState = STATE.SETTLEMENT;
+                    } else if (elapsed >= CONFIG.FLY_LAND_CHECK_AFTER_MS) {
+                        if (hasPositiveAirborneHud(img)) {
+                            landedStreak = 0;
+                        } else {
+                            var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
+                            if (findTopLeftHudMatch(tlRes, '剩余|小黑屋')) {
+                                landedStreak++;
+                                if (landedStreak >= 2) {
+                                    log('[FLY] landed safely in ' + (elapsed / 1000.0).toFixed(1) + 's -> SURVIVING');
+                                    nextState = STATE.SURVIVING;
+                                }
+                            } else if (isLobbyScreen(tlRes, img)) {
+                                nextState = STATE.LOBBY;
                             }
-                        } else if (isLobbyScreen(tlRes, img)) {
-                            nextState = STATE.LOBBY;
                         }
                     }
                 }
@@ -1737,6 +1810,7 @@ function handleFlying() {
         } finally {
             safeRecycle(img);
         }
+        if (dismissedModal) continue;
         if (nextState) return nextState;
         sleep(300);
     }
@@ -1763,35 +1837,41 @@ function handleSurviving() {
 
         var nextState = null;
         var inWater = false;
+        var dismissedModal = false;
         try {
             maybeKeepOcrAlive(img);
 
-            // 1. 优先检查淘汰/结算/分享覆盖页
-            var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
-            if (findMatch(botRes, '返回大厅|退出观战|继续|分享名次')) {
-                log('[SURVIVE] settlement detected after ' + formatMinutes(nowMs() - STATS.currentMatchStartMs));
-                nextState = STATE.SETTLEMENT;
-            } else if (findMatch(botRes, SHARE_KEYWORDS)) {
-                dismissShareRankingOverlay(img);
-                nextState = STATE.SETTLEMENT;
+            if (dismissBlackRoomInfoModalIfAny(img)) {
+                markProgress();
+                dismissedModal = true;
             } else {
-                // 2. 检查左上对局 HUD 仍在
-                var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
-                if (isLobbyScreen(tlRes, img)) {
-                    finalizeMatchAliveClock();
-                    nextState = STATE.LOBBY;
-                } else if (findTopLeftHudMatch(tlRes, '剩余|小黑屋')) {
-                    missingHudStreak = 0;
-                    markProgress();
-                    var wRes = detectWaterButtons(img);
-                    if (wRes.diveHit || wRes.floatHit) {
-                        inWater = true;
-                    }
+                // 1. 优先检查淘汰/结算/分享覆盖页
+                var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
+                if (findMatch(botRes, '返回大厅|退出观战|继续|分享名次')) {
+                    log('[SURVIVE] settlement detected after ' + formatMinutes(nowMs() - STATS.currentMatchStartMs));
+                    nextState = STATE.SETTLEMENT;
+                } else if (findMatch(botRes, SHARE_KEYWORDS)) {
+                    dismissShareRankingOverlay(img);
+                    nextState = STATE.SETTLEMENT;
                 } else {
-                    missingHudStreak++;
-                    if (missingHudStreak >= 3) {
-                        log('[SURVIVE] in-match HUD absent x3 -> DETECT');
-                        nextState = STATE.DETECT;
+                    // 2. 检查左上对局 HUD 仍在
+                    var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
+                    if (isLobbyScreen(tlRes, img)) {
+                        finalizeMatchAliveClock();
+                        nextState = STATE.LOBBY;
+                    } else if (findTopLeftHudMatch(tlRes, '剩余|小黑屋')) {
+                        missingHudStreak = 0;
+                        markProgress();
+                        var wRes = detectWaterButtons(img);
+                        if (wRes.diveHit || wRes.floatHit) {
+                            inWater = true;
+                        }
+                    } else {
+                        missingHudStreak++;
+                        if (missingHudStreak >= 3) {
+                            log('[SURVIVE] in-match HUD absent x3 -> DETECT');
+                            nextState = STATE.DETECT;
+                        }
                     }
                 }
             }
@@ -1799,6 +1879,7 @@ function handleSurviving() {
             safeRecycle(img);
         }
 
+        if (dismissedModal) continue;
         if (nextState) return nextState;
 
         // 3. 若意外进水：严禁下潜！大角度调头并持续前游回到岸上
@@ -1877,48 +1958,53 @@ function handleSettlement() {
         if (!img) { sleep(300); continue; }
         var nextState = null;
         var clickedBtn = false;
+        var dismissedModal = false;
         try {
-            var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
-            var btn = findMatch(botRes, '继续') ||
-                findMatch(botRes, '返回大厅') ||
-                findMatch(botRes, '确定') ||
-                findMatch(botRes, '退出观战') ||
-                findMatch(botRes, '暂不需要');
-            if (btn) {
-                idleTicks = 0;
-                if (/返回大厅|退出观战/.test(btn.label)) {
-                    sawRealSettlement = true;
-                    markProgress();
-                }
-                tip('结算: ' + btn.label);
-                clickMatch(btn, { maxOffset: 8, clickTime: 70 });
-                clickedBtn = true;
-            } else if (findMatch(botRes, SHARE_KEYWORDS)) {
-                idleTicks = 0;
-                sawRealSettlement = true;
-                dismissShareRankingOverlay(img);
-                sleep(280);
+            if (dismissBlackRoomInfoModalIfAny(img)) {
+                dismissedModal = true;
             } else {
-                var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
-                if (isLobbyScreen(tlRes, img)) {
-                    clearDetectStuckState();
-                    RUNTIME.settlementNoProgressRounds = 0;
-                    RUNTIME.hasActiveMatch = false;
-                    tip('已回到大厅');
-                    nextState = STATE.LOBBY;
+                var botRes = detectText(img, { region: botRoi, maxSideLen: 640, upscaleForLowRes: true });
+                var btn = findMatch(botRes, '继续') ||
+                    findMatch(botRes, '返回大厅') ||
+                    findMatch(botRes, '确定') ||
+                    findMatch(botRes, '退出观战') ||
+                    findMatch(botRes, '暂不需要');
+                if (btn) {
+                    idleTicks = 0;
+                    if (/返回大厅|退出观战/.test(btn.label)) {
+                        sawRealSettlement = true;
+                        markProgress();
+                    }
+                    tip('结算: ' + btn.label);
+                    clickMatch(btn, { maxOffset: 8, clickTime: 70 });
+                    clickedBtn = true;
+                } else if (findMatch(botRes, SHARE_KEYWORDS)) {
+                    idleTicks = 0;
+                    sawRealSettlement = true;
+                    dismissShareRankingOverlay(img);
+                    sleep(280);
                 } else {
-                    idleTicks++;
-                    if (idleTicks >= 2) {
-                        idleTicks = 0;
-                        var popRes = detectText(img, { region: popupRoi, maxSideLen: 640, upscaleForLowRes: true });
-                        var popBtn = findMatch(popRes, '继续') ||
-                            findMatch(popRes, '返回大厅') ||
-                            findMatch(popRes, '暂不需要') ||
-                            findMatch(popRes, '确定') ||
-                            findMatch(popRes, '退出观战');
-                        if (popBtn) {
-                            tip('结算弹窗: ' + popBtn.label);
-                            clickMatch(popBtn, { maxOffset: 8, clickTime: 70 });
+                    var tlRes = detectText(img, { region: tlRoi, maxSideLen: 640, upscaleForLowRes: true });
+                    if (isLobbyScreen(tlRes, img)) {
+                        clearDetectStuckState();
+                        RUNTIME.settlementNoProgressRounds = 0;
+                        RUNTIME.hasActiveMatch = false;
+                        tip('已回到大厅');
+                        nextState = STATE.LOBBY;
+                    } else {
+                        idleTicks++;
+                        if (idleTicks >= 2) {
+                            idleTicks = 0;
+                            var popRes = detectText(img, { region: popupRoi, maxSideLen: 640, upscaleForLowRes: true });
+                            var popBtn = findMatch(popRes, '继续') ||
+                                findMatch(popRes, '返回大厅') ||
+                                findMatch(popRes, '暂不需要') ||
+                                findMatch(popRes, '确定') ||
+                                findMatch(popRes, '退出观战');
+                            if (popBtn) {
+                                tip('结算弹窗: ' + popBtn.label);
+                                clickMatch(popBtn, { maxOffset: 8, clickTime: 70 });
+                            }
                         }
                     }
                 }
@@ -1926,6 +2012,7 @@ function handleSettlement() {
         } finally {
             safeRecycle(img);
         }
+        if (dismissedModal) continue;
         if (nextState) return nextState;
         sleep(clickedBtn ? 480 : CONFIG.SETTLE_POLL_MS);
     }

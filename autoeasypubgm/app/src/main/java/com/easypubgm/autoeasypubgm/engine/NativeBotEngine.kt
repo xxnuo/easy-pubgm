@@ -1397,6 +1397,30 @@ class NativeBotEngine(
         return leftBright >= 0.20 && rightYellow >= 0.15
     }
 
+    private fun hasCenterWhiteYellowOkModal(frame: FrameBuffer): Boolean {
+        val bodyBright = frame.isRegionBright(frame.normRect(0.32, 0.26, 0.36, 0.38), 175)
+        val okYellow = frame.countYellowRatio(frame.normRect(0.45, 0.66, 0.10, 0.09))
+        return bodyBright >= 0.35 && okYellow >= 0.12
+    }
+
+    private fun dismissBlackRoomInfoModalIfAny(frame: FrameBuffer, skipPixelPrefilter: Boolean = false): Boolean {
+        if (!skipPixelPrefilter && !hasCenterWhiteYellowOkModal(frame)) return false
+        val modalRes = ocrDetect(frame, frame.normRect(0.28, 0.21, 0.44, 0.58), maxSideLen = 640, upscaleForLowRes = true)
+        if (!isBlackRoomInfoModal(modalRes)) return false
+        val okBtn = findMatch(modalRes, "确定")
+        tip("关闭小黑屋说明弹窗")
+        if (okBtn != null) {
+            clickMatch(okBtn, maxOffset = 6, clickTime = 70)
+            log("[BLACKROOM] dismissed info modal via 确定 at (${okBtn.cx},${okBtn.cy})")
+        } else {
+            clickNormalized(0.500, 0.705, maxOffset = 6, clickTime = 70)
+            log("[BLACKROOM] dismissed info modal via fallback (0.500,0.705)")
+        }
+        activityPopupClicks = 0
+        sleepCancelable(450L)
+        return true
+    }
+
     private fun logStuckScreenSummary(frame: FrameBuffer, tag: String) {
         val top = ocrDetect(frame, frame.normRect(0.0, 0.0, 1.0, 0.18), maxSideLen = 640, upscaleForLowRes = true)
         val mid = ocrDetect(frame, frame.normRect(0.15, 0.25, 0.70, 0.50), maxSideLen = 640, upscaleForLowRes = true)
@@ -1593,9 +1617,21 @@ class NativeBotEngine(
         if (detectStuckSinceMs == 0L) detectStuckSinceMs = nowMs()
 
         // 1. Foreground modal dialog FIRST (before promo-btn check so dimmed background "立即前往" cannot swallow it)
-        val popRes = ocrDetect(frame, frame.normRect(0.22, 0.28, 0.56, 0.55), maxSideLen = 640, upscaleForLowRes = true)
+        val popRes = ocrDetect(frame, frame.normRect(0.22, 0.21, 0.56, 0.62), maxSideLen = 640, upscaleForLowRes = true)
         val confirmBtn = findMatch(popRes, "确定")
         val cancelBtn = findMatch(popRes, "取消")
+        if (isBlackRoomInfoModal(popRes)) {
+            activityPopupClicks = 0
+            tip("关闭小黑屋说明弹窗")
+            if (confirmBtn != null) {
+                clickMatch(confirmBtn, maxOffset = 6, clickTime = 70)
+                log("[STARTUP] dismissed black-room info modal via 确定 at (${confirmBtn.cx},${confirmBtn.cy})")
+            } else {
+                clickNormalized(0.500, 0.705, maxOffset = 6, clickTime = 70)
+                log("[STARTUP] dismissed black-room info modal via fallback (0.500,0.705)")
+            }
+            return BotState.DETECT
+        }
         val isExitMatchPrompt = findMatch(popRes, "退出本局|逃跑") != null
         val isExitGamePrompt = !isExitMatchPrompt && findMatch(popRes, "退出游戏|离开游戏|确认退出") != null
         if (isExitGamePrompt && cancelBtn != null) {
@@ -2149,6 +2185,12 @@ class NativeBotEngine(
         val actRoi = frame.normRect(0.65, 0.50, 0.35, 0.45)
         val bannerRoi = frame.normRect(0.28, 0.00, 0.44, 0.20)
 
+        // 0. Fast-path center black-room info modal (can pop up anytime during login/lobby/in-match over dimmed HUD)
+        if (dismissBlackRoomInfoModalIfAny(frame)) {
+            unknownDetectTicks = 0
+            return BotState.DETECT
+        }
+
         // 1. Check bottom settlement/share bar first (with low-res 2x upscale)
         val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
         val strongSettleHit = findMatch(botRes, "返回大厅|退出观战")
@@ -2331,6 +2373,9 @@ class NativeBotEngine(
             sleepCancelable(400L)
             return BotState.DETECT
         }
+        if (dismissBlackRoomInfoModalIfAny(frame)) {
+            return BotState.DETECT
+        }
         val tlRes = ocrDetect(frame, frame.normRect(0.0, 0.0, 0.34, 0.36), maxSideLen = 640, upscaleForLowRes = true)
         if (findMatch(tlRes, "匹配中") != null) {
             hasActiveMatch = true
@@ -2370,6 +2415,10 @@ class NativeBotEngine(
             }
             val frame = capture() ?: run {
                 sleepCancelable(400L)
+                continue
+            }
+            if (dismissBlackRoomInfoModalIfAny(frame)) {
+                hasSig = false
                 continue
             }
             frame.sampleRoiLuma(tlRoi, out = curTlSig)
@@ -2467,6 +2516,10 @@ class NativeBotEngine(
             }
             val frame = capture() ?: run {
                 sleepCancelable(500L)
+                continue
+            }
+            if (dismissBlackRoomInfoModalIfAny(frame)) {
+                hasSig = false
                 continue
             }
             frame.sampleRoiLuma(tlRoi, out = curTlSig)
@@ -3163,6 +3216,9 @@ class NativeBotEngine(
                 sleepCancelable(250L)
                 continue
             }
+            if (dismissBlackRoomInfoModalIfAny(jFrame)) {
+                continue
+            }
             val leaveHit = findLeaveButton(jFrame, false)
             if (leaveHit != null) {
                 airborneStreak = 0
@@ -3241,6 +3297,9 @@ class NativeBotEngine(
                 sleepCancelable(400L)
                 continue
             }
+            if (dismissBlackRoomInfoModalIfAny(frame)) {
+                continue
+            }
             val wRes = detectWaterButtons(frame, actRoi)
             if (wRes.diveHit != null || wRes.floatHit != null) {
                 log("[BLACKROOM][FLY] landed in water -> SURVIVING swim-back")
@@ -3289,6 +3348,10 @@ class NativeBotEngine(
             cycleIdx++
             val frame = capture() ?: run {
                 sleepCancelable(500L)
+                continue
+            }
+            if (dismissBlackRoomInfoModalIfAny(frame)) {
+                markProgress()
                 continue
             }
 
@@ -3398,6 +3461,9 @@ class NativeBotEngine(
             }
             val frame = capture() ?: run {
                 sleepCancelable(300L)
+                continue
+            }
+            if (dismissBlackRoomInfoModalIfAny(frame)) {
                 continue
             }
             val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
@@ -3545,6 +3611,16 @@ class NativeBotEngine(
         private val CHAT_SOFT_TOKENS = listOf(
             "吉莉", "光子鸡", "机器人", "发送", "聊天", "回复", "提问", "对话", "助手", "说点什么", "语音输入", "换一换"
         )
+
+        private val BLACK_ROOM_INFO_RE = Regex(
+            "小黑屋说明|已被移入小黑屋|因多次违规|匹配的玩家均为小黑屋|不计算积分和战绩|不触发晋级赛|可对队友造成伤害"
+        )
+
+        internal fun isBlackRoomInfoModal(boxes: List<OcrBox>): Boolean {
+            if (boxes.isEmpty()) return false
+            val joined = boxes.joinToString(" ") { it.label }
+            return BLACK_ROOM_INFO_RE.containsMatchIn(joined)
+        }
 
         internal fun isChatOrAssistantScreen(boxes: List<OcrBox>): Boolean {
             if (boxes.isEmpty()) return false

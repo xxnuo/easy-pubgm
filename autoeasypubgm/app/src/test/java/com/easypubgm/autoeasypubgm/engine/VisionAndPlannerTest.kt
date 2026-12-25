@@ -523,5 +523,11 @@ class VisionAndPlannerTest {
         // Top-left 小黑屋 badge next to 和平精英 at ~0.24W must be accepted, while livestream overlay below is rejected
         assertTrue(NativeBotEngine.isTopLeftHudBox(OcrBox("小黑屋", 0.98f, 280, 12, 330, 32), 1280, 576))
         assertFalse(NativeBotEngine.isTopLeftHudBox(OcrBox("剩余 21", 0.99f, 328, 108, 366, 124), 1280, 576))
+
+        // Black-room info modal text detection
+        assertTrue(NativeBotEngine.isBlackRoomInfoModal(listOf(OcrBox("小黑屋说明", 0.99f, 420, 150, 560, 180))))
+        assertTrue(NativeBotEngine.isBlackRoomInfoModal(listOf(OcrBox("因多次违规，已被移入小黑屋", 0.98f, 420, 200, 700, 225))))
+        assertTrue(NativeBotEngine.isBlackRoomInfoModal(listOf(OcrBox("不计算积分和战绩", 0.97f, 420, 260, 620, 285))))
+        assertFalse(NativeBotEngine.isBlackRoomInfoModal(listOf(OcrBox("小黑屋", 0.99f, 280, 12, 330, 32))))
     }
 }
