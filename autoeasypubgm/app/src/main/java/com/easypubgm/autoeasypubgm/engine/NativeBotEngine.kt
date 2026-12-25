@@ -3,6 +3,7 @@ package com.easypubgm.autoeasypubgm.engine
 import android.content.Context
 import android.graphics.Bitmap
 import com.easypubgm.autoeasypubgm.AppSettings
+import com.easypubgm.autoeasypubgm.BotMode
 import com.easypubgm.autoeasypubgm.backend.DaemonClient
 import com.easypubgm.autoeasypubgm.engine.CalibrationStore.CalibData
 import com.easypubgm.autoeasypubgm.engine.CalibrationStore.EmoteTargetCalib
@@ -40,6 +41,7 @@ class NativeBotEngine(
         fun onStateChanged(running: Boolean, paused: Boolean)
         fun onStatus(text: String)
         fun onScoreUpdated(totalLostScore: Int, currentLevel: String)
+        fun onBlackRoomStatsUpdated(totalAliveMs: Long, matchCount: Int) {}
         fun onLog(msg: String)
         fun onStuckRecoveryRequested(reason: String) {}
     }
@@ -61,6 +63,7 @@ class NativeBotEngine(
         ON_PLANE,
         FLYING,
         DIVING,
+        SURVIVING,
         SETTLEMENT
     }
 
@@ -85,6 +88,9 @@ class NativeBotEngine(
     private var pendingWaterButtons: WaterButtons? = null
     private var totalLostScore: Int = 0
     private var currentLevel: String = ""
+    private var blackRoomTotalAliveMs: Long = 0L
+    private var blackRoomMatchStartMs: Long = 0L
+    private var blackRoomMatchCount: Int = 0
     private var scoreRecordedForMatch: Boolean = false
     private var levelRecordedForMatch: Boolean = false
     private var startupGraceDone: Boolean = false
@@ -131,7 +137,9 @@ class NativeBotEngine(
         markProgress()
 
         callbacks.onStateChanged(true, false)
-        if (totalLostScore != 0 || currentLevel.isNotEmpty()) {
+        if (isBlackRoomMode()) {
+            callbacks.onBlackRoomStatsUpdated(getLiveBlackRoomAliveMs(), blackRoomMatchCount)
+        } else if (totalLostScore != 0 || currentLevel.isNotEmpty()) {
             callbacks.onScoreUpdated(totalLostScore, currentLevel)
         }
 
@@ -218,6 +226,32 @@ class NativeBotEngine(
     private fun shouldStop(): Boolean = stopFlag.get() || Thread.currentThread().isInterrupted
 
     private fun currentSettings(): AppSettings? = activeSettingsProvider?.invoke()
+
+    private fun isBlackRoomMode(): Boolean = currentSettings()?.botMode == BotMode.BLACK_ROOM
+
+    private fun getLiveBlackRoomAliveMs(): Long {
+        val extra = if (blackRoomMatchStartMs > 0L) max(0L, nowMs() - blackRoomMatchStartMs) else 0L
+        return blackRoomTotalAliveMs + extra
+    }
+
+    private fun startBlackRoomAliveClockIfNeeded() {
+        if (blackRoomMatchStartMs == 0L) {
+            blackRoomMatchStartMs = nowMs()
+            blackRoomMatchCount++
+            log("[BLACKROOM] match #$blackRoomMatchCount alive timer started")
+            callbacks.onBlackRoomStatsUpdated(getLiveBlackRoomAliveMs(), blackRoomMatchCount)
+        }
+    }
+
+    private fun finalizeBlackRoomAliveClock() {
+        if (blackRoomMatchStartMs > 0L) {
+            val dur = max(0L, nowMs() - blackRoomMatchStartMs)
+            blackRoomTotalAliveMs += dur
+            blackRoomMatchStartMs = 0L
+            log("[BLACKROOM] match #$blackRoomMatchCount finished alive=${formatDurationShort(dur)} total=${formatDurationShort(blackRoomTotalAliveMs)}")
+            callbacks.onBlackRoomStatsUpdated(blackRoomTotalAliveMs, blackRoomMatchCount)
+        }
+    }
 
     private fun log(msg: String) {
         callbacks.onLog(msg)
@@ -463,6 +497,7 @@ class NativeBotEngine(
                         BotState.ON_PLANE -> handleOnPlane()
                         BotState.FLYING -> handleFlying()
                         BotState.DIVING -> handleDiving()
+                        BotState.SURVIVING -> handleSurviving()
                         BotState.SETTLEMENT -> handleSettlement()
                     }
                 } catch (_: InterruptedException) {
@@ -1572,13 +1607,22 @@ class NativeBotEngine(
             return BotState.DETECT
         }
         val isReconnectPrompt = findMatch(popRes, "重新进入竞赛|重新连接|重连|重新进入") != null
-        if (isReconnectPrompt && cancelBtn != null) {
-            activityPopupClicks = 0
-            tip("放弃残局重连，直接开新局")
-            clickMatch(cancelBtn, maxOffset = 6, clickTime = 70)
-            log("[STARTUP] declined reconnect modal via 取消 to start fresh match")
-            hasActiveMatch = false
-            return BotState.DETECT
+        if (isReconnectPrompt) {
+            if (isBlackRoomMode() && confirmBtn != null) {
+                activityPopupClicks = 0
+                tip("重连小黑屋对局继续刷时长")
+                clickMatch(confirmBtn, maxOffset = 6, clickTime = 70)
+                log("[STARTUP] accepted reconnect modal in black-room mode to preserve match duration")
+                return BotState.DETECT
+            }
+            if (cancelBtn != null) {
+                activityPopupClicks = 0
+                tip("放弃残局重连，直接开新局")
+                clickMatch(cancelBtn, maxOffset = 6, clickTime = 70)
+                log("[STARTUP] declined reconnect modal via 取消 to start fresh match")
+                hasActiveMatch = false
+                return BotState.DETECT
+            }
         }
         val centerBright = if (cancelBtn != null && confirmBtn != null) {
             frame.isRegionBright(frame.normRect(0.32, 0.30, 0.36, 0.32), 170)
@@ -2153,6 +2197,10 @@ class NativeBotEngine(
             clearDetectStuckState()
             settlementNoProgressRounds = 0
             markProgress()
+            if (isBlackRoomMode()) {
+                log("[STATE] DETECT -> SURVIVING (black-room water recovery, ${nowMs() - t0}ms)")
+                return BotState.SURVIVING
+            }
             log("[STATE] DETECT -> DIVING (${nowMs() - t0}ms)")
             return BotState.DIVING
         }
@@ -2166,7 +2214,8 @@ class NativeBotEngine(
             log("[STATE] DETECT -> ON_PLANE (${nowMs() - t0}ms)")
             return BotState.ON_PLANE
         }
-        if (findTopLeftHudMatch(tlRes, "剩余") != null) {
+        val inMatchHudPattern = if (isBlackRoomMode()) "剩余|小黑屋" else "剩余"
+        if (findTopLeftHudMatch(tlRes, inMatchHudPattern) != null) {
             clearDetectStuckState()
             settlementNoProgressRounds = 0
             val midCabinRes = ocrDetect(frame, frame.normRect(0.15, 0.30, 0.40, 0.25), maxSideLen = 640, upscaleForLowRes = true)
@@ -2188,6 +2237,12 @@ class NativeBotEngine(
                 markProgress()
                 log("[STATE] DETECT -> FLYING (${nowMs() - t0}ms)")
                 return BotState.FLYING
+            }
+            if (isBlackRoomMode()) {
+                groundStreak = 0
+                markProgress()
+                log("[STATE] DETECT -> SURVIVING (black-room ground active, ${nowMs() - t0}ms)")
+                return BotState.SURVIVING
             }
             groundStreak++
             log("[STATE] DETECT: on ground streak=$groundStreak (剩余 without 舱内/离开/airborne)")
@@ -2248,7 +2303,20 @@ class NativeBotEngine(
 
     private fun handleLobby(): BotState {
         groundStreak = 0
-        if (currentSettings()?.autoLobbySetupEnabled == true && (!fpsSetupDone || !mapSetupDone)) {
+        if (isBlackRoomMode()) {
+            finalizeBlackRoomAliveClock()
+            // 小黑屋模式不改动系统锁定的匹配模式/选图，仅可选切低帧率
+            if (currentSettings()?.autoLobbySetupEnabled == true && !fpsSetupDone) {
+                fpsSetupDone = true
+                try {
+                    ensureLowestFrameRate()
+                } catch (t: Throwable) {
+                    log("[WARN] ensureLowestFrameRate failed: ${t.message}")
+                    waitBackToCleanLobby(2)
+                }
+                sleepCancelable(300L)
+            }
+        } else if (currentSettings()?.autoLobbySetupEnabled == true && (!fpsSetupDone || !mapSetupDone)) {
             runLobbyStartupSetup()
             sleepCancelable(300L)
         }
@@ -2257,7 +2325,7 @@ class NativeBotEngine(
         pendingWaterButtons = null
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
-        tip("准备开始游戏")
+        tip(if (isBlackRoomMode()) "准备开始小黑屋匹配" else "准备开始游戏")
 
         val frame = capture() ?: run {
             sleepCancelable(400L)
@@ -2318,8 +2386,8 @@ class NativeBotEngine(
                     diffSkips = 0
                 }
             }
-            if (findMatch(tlRes, "剩余|舱内") != null) return BotState.ON_PLANE
-            if (findMatch(tlRes, "人数") != null) return BotState.SPAWN_ISLAND
+            if (findTopLeftHudMatch(tlRes, "剩余|舱内|小黑屋") != null) return BotState.ON_PLANE
+            if (findTopLeftHudMatch(tlRes, "人数") != null) return BotState.SPAWN_ISLAND
 
             val startBtn = findMatch(tlRes, "开始游戏")
             val matchingBtn = findMatch(tlRes, "匹配中")
@@ -2389,7 +2457,8 @@ class NativeBotEngine(
 
         var emoteAttempts = 0
         var lastEmoteTryAt = 0L
-        var emoteDone = currentSettings()?.spawnEmoteEnabled != true
+        var emoteDone = isBlackRoomMode() || currentSettings()?.spawnEmoteEnabled != true
+        var lastMicroMoveAt = nowMs()
 
         while (!shouldStop()) {
             if (nowMs() - enterAt > 120_000L) {
@@ -2443,12 +2512,20 @@ class NativeBotEngine(
                 diffSkips = 0
             }
 
+            if (isBlackRoomMode() && nowMs() - lastMicroMoveAt >= 9_000L) {
+                lastMicroMoveAt = nowMs()
+                pushJoystickForDuration(1200, randRange(-40.0, 40.0), preferSprint = false)
+            }
+
             sleepCancelable(SPAWN_POLL_MS)
         }
         return BotState.DETECT
     }
 
     private fun handleOnPlane(): BotState {
+        if (isBlackRoomMode()) {
+            return handleOnPlaneBlackRoom()
+        }
         tip("上飞机，开图规划航线")
         activePlan = null
         pendingWaterButtons = null
@@ -2696,6 +2773,9 @@ class NativeBotEngine(
     }
 
     private fun handleFlying(): BotState {
+        if (isBlackRoomMode()) {
+            return handleFlyingBlackRoom()
+        }
         tip("离机等待动画 1.0s")
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
@@ -3038,7 +3118,257 @@ class NativeBotEngine(
         return BotState.DETECT
     }
 
+    private fun pushJoystickForDuration(durMs: Int, angleDegFromUp: Double, preferSprint: Boolean) {
+        val jc = getJoystickCoords()
+        val jx = clampInt((jc.joyX + randRange(-6.0, 6.0)).roundToInt(), 12, max(12, screenW - 12))
+        val jy = clampInt((jc.joyY + randRange(-6.0, 6.0)).roundToInt(), 12, max(12, screenH - 12))
+        val rad = Math.toRadians(angleDegFromUp)
+        val radius = if (preferSprint) (screenH * 0.32).roundToInt() else (screenH * 0.21).roundToInt()
+        val maxTx = max(12, (screenW * 0.45).roundToInt())
+        val minTy = (screenH * 0.16).roundToInt()
+        val tx = clampInt((jx + kotlin.math.sin(rad) * radius).roundToInt(), 12, maxTx)
+        val ty = clampInt((jy - kotlin.math.cos(rad) * radius).roundToInt(), minTy, max(minTy, screenH - 12))
+        val tx2 = clampInt((tx + randRange(-14.0, 14.0)).roundToInt(), 12, maxTx)
+        val ty2 = clampInt((ty + randRange(-10.0, 10.0)).roundToInt(), minTy, max(minTy, screenH - 12))
+        val totalDur = clampInt(durMs, 800, 7500)
+        swipePath(
+            totalDur,
+            floatArrayOf(
+                jx.toFloat(), jy.toFloat(),
+                tx.toFloat(), ty.toFloat(),
+                tx2.toFloat(), ty2.toFloat(),
+                tx.toFloat(), ty.toFloat(),
+                tx2.toFloat(), ty2.toFloat()
+            )
+        )
+    }
+
+    private fun handleOnPlaneBlackRoom(): BotState {
+        tip("上飞机，准备中段跳伞入陆")
+        activePlan = null
+        pendingWaterButtons = null
+        hasActiveMatch = true
+        startBlackRoomAliveClockIfNeeded()
+        markProgress()
+
+        val waitAfterLeaveMs = Random.nextLong(10_000L, 18_001L)
+        var hardCap = nowMs() + 75_000L
+        var firstLeaveAt = 0L
+        var airborneStreak = 0
+        var pollIdx = 0
+        var lastTipAt = 0L
+
+        while (!shouldStop() && nowMs() < hardCap) {
+            val jFrame = capture() ?: run {
+                sleepCancelable(250L)
+                continue
+            }
+            val leaveHit = findLeaveButton(jFrame, false)
+            if (leaveHit != null) {
+                airborneStreak = 0
+                if (firstLeaveAt == 0L) {
+                    firstLeaveAt = nowMs()
+                    lastTipAt = firstLeaveAt
+                    hardCap = max(hardCap, firstLeaveAt + waitAfterLeaveMs + 12_000L)
+                    log("[BLACKROOM][PLANE] LEAVE appeared, waiting ${fmt(waitAfterLeaveMs / 1000.0, 1)}s for inland drop")
+                    tip("等机 ${fmt(waitAfterLeaveMs / 1000.0, 1)}s 后跳陆地")
+                } else if (nowMs() - lastTipAt >= 2000L) {
+                    val rem = max(0L, waitAfterLeaveMs - (nowMs() - firstLeaveAt))
+                    if (rem > 0L) {
+                        lastTipAt = nowMs()
+                        tip("等机 ${fmt(rem / 1000.0, 1)}s 后跳陆地")
+                    }
+                }
+                if (nowMs() - firstLeaveAt >= waitAfterLeaveMs) {
+                    clickMatch(leaveHit, maxOffset = 8, clickTime = 70)
+                    sleepCancelable(240L)
+                    capture()?.let { cFrame ->
+                        findLeaveButton(cFrame, false)?.let { again ->
+                            clickMatch(again, maxOffset = 6, clickTime = 75)
+                        }
+                    }
+                    log("[BLACKROOM][PLANE] clicked LEAVE for inland drop")
+                    break
+                }
+            } else if (firstLeaveAt == 0L && (pollIdx % 4) == 2) {
+                findCancelFollowButton(jFrame)?.let { followHit ->
+                    tip("取消跟随队友")
+                    clickMatch(followHit, maxOffset = 6, clickTime = 70)
+                    sleepCancelable(300L)
+                }
+            } else if ((pollIdx % 2) == 1) {
+                if (hasPositiveAirborneHud(jFrame)) {
+                    airborneStreak++
+                    if (airborneStreak >= 2) break
+                } else {
+                    airborneStreak = 0
+                }
+            }
+            pollIdx++
+            sleepCancelable(250L)
+        }
+        return BotState.FLYING
+    }
+
+    private fun handleFlyingBlackRoom(): BotState {
+        tip("跳伞平飞分散落点")
+        startBlackRoomAliveClockIfNeeded()
+        markProgress()
+        sleepCancelable(EXIT_PLANE_ANIM_WAIT_MS)
+
+        val sideSign = if (Random.nextBoolean()) 1.0 else -1.0
+        swipeCameraHorizontal(sideSign * screenW * randRange(0.08, 0.18))
+        sleepCancelable(160L)
+        lookUp()
+
+        val flyStartAt = nowMs()
+        var landedStreak = 0
+        val tlRoi = normRect(0.0, 0.0, 0.34, 0.25)
+        val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
+        val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
+
+        while (!shouldStop()) {
+            val elapsed = nowMs() - flyStartAt
+            if (elapsed >= 65_000L) {
+                log("[BLACKROOM][FLY] max flight duration reached -> SURVIVING")
+                return BotState.SURVIVING
+            }
+
+            pushJoystickForDuration(2400, randRange(-10.0, 10.0), preferSprint = true)
+            if (shouldStop()) break
+
+            val frame = capture() ?: run {
+                sleepCancelable(400L)
+                continue
+            }
+            val wRes = detectWaterButtons(frame, actRoi)
+            if (wRes.diveHit != null || wRes.floatHit != null) {
+                log("[BLACKROOM][FLY] landed in water -> SURVIVING swim-back")
+                return BotState.SURVIVING
+            }
+            val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
+            if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅") != null) {
+                return BotState.SETTLEMENT
+            }
+            if (elapsed >= 28_000L) {
+                if (hasPositiveAirborneHud(frame)) {
+                    landedStreak = 0
+                } else {
+                    val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
+                    if (findTopLeftHudMatch(tlRes, "剩余|小黑屋") != null) {
+                        landedStreak++
+                        if (landedStreak >= 2) {
+                            log("[BLACKROOM][FLY] landed safely in ${fmt(elapsed / 1000.0, 1)}s -> SURVIVING")
+                            return BotState.SURVIVING
+                        }
+                    } else if (isLobbyScreen(tlRes, frame)) {
+                        return BotState.LOBBY
+                    }
+                }
+            }
+            sleepCancelable(300L)
+        }
+        return BotState.DETECT
+    }
+
+    private fun handleSurviving(): BotState {
+        hasActiveMatch = true
+        startBlackRoomAliveClockIfNeeded()
+        markProgress()
+        tip("小黑屋局内活跃移动")
+
+        val jc = getJoystickCoords()
+        val tlRoi = normRect(0.0, 0.0, 0.34, 0.25)
+        val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
+        val actRoi = normRect(0.65, 0.50, 0.35, 0.45)
+        var missingHudStreak = 0
+        var cycleIdx = 0
+        var lastTurnSign = if (Random.nextBoolean()) 1.0 else -1.0
+
+        while (!shouldStop()) {
+            cycleIdx++
+            val frame = capture() ?: run {
+                sleepCancelable(500L)
+                continue
+            }
+
+            val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
+            if (findMatch(botRes, "返回大厅|退出观战|继续|分享名次") != null) {
+                log("[BLACKROOM][SURVIVE] settlement detected")
+                return BotState.SETTLEMENT
+            }
+            if (findMatch(botRes, SHARE_KEYWORDS) != null) {
+                dismissShareRankingOverlay(frame)
+                return BotState.SETTLEMENT
+            }
+
+            val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
+            if (isLobbyScreen(tlRes, frame)) {
+                finalizeBlackRoomAliveClock()
+                return BotState.LOBBY
+            }
+            var inWater = false
+            if (findTopLeftHudMatch(tlRes, "剩余|小黑屋") != null) {
+                missingHudStreak = 0
+                markProgress()
+                callbacks.onBlackRoomStatsUpdated(getLiveBlackRoomAliveMs(), blackRoomMatchCount)
+                val wRes = detectWaterButtons(frame, actRoi)
+                inWater = wRes.diveHit != null || wRes.floatHit != null
+            } else {
+                missingHudStreak++
+                if (missingHudStreak >= 3) {
+                    log("[BLACKROOM][SURVIVE] in-match HUD absent x3 -> DETECT")
+                    return BotState.DETECT
+                }
+            }
+
+            if (inWater) {
+                tip("检测到水域，调头游回岸边")
+                log("[BLACKROOM][SURVIVE] water detected, turning around to swim back")
+                swipeCameraHorizontal(lastTurnSign * screenW * 0.26)
+                sleepCancelable(180L)
+                lookUp()
+                pushJoystickForDuration(4800, 0.0, preferSprint = true)
+                sleepCancelable(300L)
+                continue
+            }
+
+            tip("小黑屋活跃移动 (第${cycleIdx}轮)")
+            if (cycleIdx % 2 == 0) {
+                if (Random.nextDouble() < 0.30) {
+                    lastTurnSign = -lastTurnSign
+                    swipeCameraHorizontal(lastTurnSign * screenW * randRange(0.16, 0.28))
+                } else {
+                    swipeCameraHorizontal(lastTurnSign * screenW * randRange(0.05, 0.14))
+                }
+                sleepCancelable(Random.nextLong(140L, 281L))
+            }
+
+            val moveDur = Random.nextInt(3200, 6201)
+            val moveAngle = randRange(-32.0, 32.0)
+            val useSprint = (cycleIdx % 3) != 0
+            pushJoystickForDuration(moveDur, moveAngle, preferSprint = useSprint)
+
+            if (cycleIdx % 2 == 1) {
+                sleepCancelable(Random.nextLong(120L, 261L))
+                clickNormalized(0.935, 0.720, maxOffset = 8, clickTime = 65)
+            } else if (cycleIdx % 6 == 0) {
+                sleepCancelable(Random.nextLong(150L, 301L))
+                clickNormalized(0.840, 0.910, maxOffset = 8, clickTime = 65)
+                sleepCancelable(Random.nextLong(450L, 851L))
+                clickNormalized(0.840, 0.910, maxOffset = 8, clickTime = 65)
+                unlockSprintJoystick(jc, 0.14)
+            }
+
+            sleepCancelable(Random.nextLong(600L, 1801L))
+        }
+        return BotState.DETECT
+    }
+
     private fun handleSettlement(): BotState {
+        if (isBlackRoomMode()) {
+            finalizeBlackRoomAliveClock()
+        }
         tip("自动结算回大厅")
         val settleStartAt = nowMs()
         val botRoi = normRect(0.35, 0.85, 0.65, 0.15)
@@ -3413,7 +3743,20 @@ class NativeBotEngine(
         }
 
         internal fun isTopLeftHudBox(box: OcrBox, screenW: Int, screenH: Int): Boolean {
-            return box.cx < screenW * 0.22 && box.cy < screenH * 0.14
+            return box.cx < screenW * 0.28 && box.cy < screenH * 0.14
+        }
+
+        internal fun formatDurationShort(ms: Long): String {
+            val totalSec = max(0L, ms / 1000L)
+            val mins = totalSec / 60L
+            val secs = totalSec % 60L
+            return if (mins >= 60L) {
+                val hrs = mins / 60L
+                val remMin = mins % 60L
+                String.format(Locale.US, "%dh%02dm", hrs, remMin)
+            } else {
+                String.format(Locale.US, "%dm%02ds", mins, secs)
+            }
         }
     }
 }

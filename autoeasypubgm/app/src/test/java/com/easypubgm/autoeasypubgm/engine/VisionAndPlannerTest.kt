@@ -512,4 +512,16 @@ class VisionAndPlannerTest {
         assertEquals(NativeBotEngine.EscapeAction.TOP_LEFT_BACK, NativeBotEngine.selectEscapeAction(1, true))
         assertEquals(NativeBotEngine.EscapeAction.TOP_LEFT_BACK, NativeBotEngine.selectEscapeAction(7, true))
     }
+
+    @Test
+    fun blackRoomDurationFormattingAndHudBounds() {
+        assertEquals("0m00s", NativeBotEngine.formatDurationShort(0L))
+        assertEquals("0m45s", NativeBotEngine.formatDurationShort(45_000L))
+        assertEquals("12m05s", NativeBotEngine.formatDurationShort(725_000L))
+        assertEquals("1h05m", NativeBotEngine.formatDurationShort(3_900_000L))
+
+        // Top-left 小黑屋 badge next to 和平精英 at ~0.24W must be accepted, while livestream overlay below is rejected
+        assertTrue(NativeBotEngine.isTopLeftHudBox(OcrBox("小黑屋", 0.98f, 280, 12, 330, 32), 1280, 576))
+        assertFalse(NativeBotEngine.isTopLeftHudBox(OcrBox("剩余 21", 0.99f, 328, 108, 366, 124), 1280, 576))
+    }
 }

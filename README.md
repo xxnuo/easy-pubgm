@@ -6,8 +6,10 @@
 
 项目提供**两套完全独立、可单独使用**的方案，共享同一套自动挂机决策逻辑，仅运行环境与权限要求不同：
 
-- **方案一：AutoEasyPubgm 原生后台挂机 App（推荐）**（[autoeasypubgm/](autoeasypubgm/)）：独立 Android App，**不依赖 AutoJS6 及任何外部插件**，内置离线 PP-OCRv6 与纯 Kotlin 视觉/航线引擎，支持 Shizuku（免 Root）与 Root 在后台虚拟副屏静默挂机。
-- **方案二：AutoJS6 前台挂机脚本（免 Shizuku / 免 Root）**（[easypubgm.js](easypubgm.js)）：独立 AutoJS6 脚本，无需 Root 也无需 Shizuku，适合仅安装 AutoJS6 在前台直接运行。
+- **方案一：AutoEasyPubgm 原生后台挂机 App（推荐）**（[autoeasypubgm/](autoeasypubgm/)）：独立 Android App，**不依赖 AutoJS6 及任何外部插件**，内置离线 PP-OCRv6 与纯 Kotlin 视觉/航线引擎，支持 Shizuku（免 Root）与 Root 在后台虚拟副屏静默挂机，支持切换「常规掉分」与「小黑屋刷时长」双模式。
+- **方案二：AutoJS6 前台挂机脚本（免 Shizuku / 免 Root）**：独立 AutoJS6 脚本，无需 Root 也无需 Shizuku，适合仅安装 AutoJS6 在前台直接运行：
+  - [easypubgm.js](easypubgm.js)：常规掉分脚本（海岛智能入海速沉）。
+  - [easypubgm_blackroom.js](easypubgm_blackroom.js)：小黑屋刷时长脚本（陆地中段跳伞 + 局内持续活跃移动/随机转向/跳跃翻越/防溺水上岸）。
 
 ## 方案一：AutoEasyPubgm 原生后台挂机 App（推荐）
 
@@ -21,7 +23,9 @@
   - 支持 Root 后台低功耗限频（CPU 小核绑核 + `uclamp` / 优先级限制），停止时同步恢复；
   - 支持 HyperOS / MIUI 后台白名单、0.8s 内核 `cgroup.freeze` 防冻结守护，以及副屏拉起后自动解除主屏游戏防误触（`gb_boosting=0`）；
   - 看门狗每 10 秒巡检：自动重置退出或滞留主屏的游戏实例、重启超 90 秒无心跳的托管线程、并在超 360 秒无对局进展或覆盖层卡死时自动强杀重拉游戏自愈。
-- **全流程自动化闭环**：自动关闭启动公告、活动弹窗、赛事直播、残局重连及聊天/AI 助手等覆盖页（失败时多策略轮换逃逸）；可选自动切换最低帧率与强制单选经典海岛四人单排；大厅自动匹配与超时重匹配；出生岛可选自动跳「打歌舞」；上飞机自动取消跟随队友、开大地图识别红白航线与深海并规划最优入海策略（垂直俯冲 / 混合滑翔后俯冲 / 全程滑翔）；离机闭环飞海，意外落陆地时自动退局重开；落水解除冲刺锁沉入水下静等成盒；极速结算并关闭分享名次页，双帧复核实时统计累计掉分与当前段位。
+- **全流程自动化闭环（双模式）**：
+  - **常规掉分模式**：自动关闭启动公告、活动弹窗、赛事直播、残局重连及聊天/AI 助手等覆盖页（失败时多策略轮换逃逸）；可选自动切换最低帧率与强制单选经典海岛四人单排；大厅自动匹配与超时重匹配；出生岛可选自动跳「打歌舞」；上飞机自动取消跟随队友、开大地图识别红白航线与深海并规划最优入海策略（垂直俯冲 / 混合滑翔后俯冲 / 全程滑翔）；离机闭环飞海，意外落陆地时自动退局重开；落水解除冲刺锁沉入水下静等成盒；极速结算并关闭分享名次页，双帧复核实时统计累计掉分与当前段位。
+  - **小黑屋刷时长模式**：保持系统锁定的当前匹配不改动选图；上飞机后延迟飞入陆地中段跳伞并分散落点；落地后进入局内活跃循环（持续斜向/直推移动、周期随机转向防卡墙、间歇跳跃翻越矮墙与蹲起、遇水自动调头游回岸边绝不下潜）；遭遇残局重连自动重连保时长，淘汰后自动结算续局，实时统计累计局内有效时长与局数。
 
 ### 环境要求
 
@@ -77,9 +81,9 @@ cd autoeasypubgm
 
 ### 使用方法
 
-1. 将 [easypubgm.js](easypubgm.js) 放入手机 AutoJS6 脚本目录（默认 `/storage/emulated/0/Documents/脚本`）。
-2. 打开和平精英并停留在排位大厅界面。
-3. 通过 AutoJS6（或悬浮窗）启动 `easypubgm.js` 即可自动运行。
+1. 将 [easypubgm.js](easypubgm.js)（掉分）或 [easypubgm_blackroom.js](easypubgm_blackroom.js)（小黑屋刷时长）放入手机 AutoJS6 脚本目录（默认 `/storage/emulated/0/Documents/脚本`）。
+2. 打开和平精英并停留在对应模式大厅（或已在进行中的小黑屋对局内）。
+3. 通过 AutoJS6（或悬浮窗）启动对应脚本即可自动运行。
 
 ## 游戏设置建议（通用）
 
@@ -92,10 +96,11 @@ cd autoeasypubgm
 
 ```text
 easy-pubgm/
-├── autoeasypubgm/        # 原生后台虚拟副屏挂机 App（Kotlin / Java / JNI(C) / Gradle，内置 PP-OCRv6）
-├── easypubgm.js          # AutoJS6 前台挂机脚本（免 Shizuku / 免 Root，独立使用）
-├── assets/preview.jpg    # 运行效果预览图
-└── README.md             # 项目说明文档
+├── autoeasypubgm/            # 原生后台虚拟副屏挂机 App（Kotlin / Java / JNI(C) / Gradle，内置 PP-OCRv6）
+├── easypubgm.js              # AutoJS6 前台常规掉分脚本（免 Shizuku / 免 Root，独立使用）
+├── easypubgm_blackroom.js    # AutoJS6 前台小黑屋刷时长脚本（免 Shizuku / 免 Root，独立使用）
+├── assets/preview.jpg        # 运行效果预览图
+└── README.md                 # 项目说明文档
 ```
 
 ## 使用说明 / 风险提示

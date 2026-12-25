@@ -13,6 +13,7 @@ import android.os.PowerManager
 import android.view.MotionEvent
 import androidx.core.app.NotificationCompat
 import com.easypubgm.autoeasypubgm.AppConfig
+import com.easypubgm.autoeasypubgm.BotMode
 import com.easypubgm.autoeasypubgm.PrivilegeMode
 import com.easypubgm.autoeasypubgm.R
 import com.easypubgm.autoeasypubgm.backend.ActiveBackend
@@ -109,6 +110,7 @@ data class SessionUiState(
     val actualFlagsHex: String = "",
     val gameMuted: Boolean = false,
     val botRunning: Boolean = false,
+    val botMode: BotMode = BotMode.DROP_SCORE,
     val scriptPaused: Boolean = false,
     val scriptStatusText: String = "",
     val lostScore: String = "",
@@ -145,6 +147,7 @@ class VirtualDisplayService : Service() {
         super.onCreate()
         instance = this
         config = AppConfig(this)
+        _state.update { it.copy(botMode = config.load().botMode) }
         ensureChannel()
 
         ocr = NativeOcr(this, numThreads = 1)
@@ -200,6 +203,16 @@ class VirtualDisplayService : Service() {
                     prev.copy(
                         lostScore = totalLostScore.toString(),
                         currentLevel = currentLevel.ifBlank { "-" }
+                    )
+                }
+                updateNotification()
+            }
+
+            override fun onBlackRoomStatsUpdated(totalAliveMs: Long, matchCount: Int) {
+                _state.update { prev ->
+                    prev.copy(
+                        lostScore = NativeBotEngine.formatDurationShort(totalAliveMs),
+                        currentLevel = "${matchCount}局"
                     )
                 }
                 updateNotification()
@@ -358,6 +371,7 @@ class VirtualDisplayService : Service() {
                         tier = r.tier,
                         actualFlagsHex = r.actualFlagsHex,
                         gameMuted = muted,
+                        botMode = settings.botMode,
                         scriptPaused = false
                     )
                 }
@@ -479,6 +493,15 @@ class VirtualDisplayService : Service() {
         _state.update { it.copy(scriptPaused = next) }
         appendLog(if (next) "已暂停原生托管（手操模式）" else "已恢复原生托管")
         updateNotification()
+    }
+
+    fun onBotModeChanged(newMode: BotMode) {
+        _state.update { it.copy(botMode = newMode, lostScore = "", currentLevel = "") }
+        appendLog("已切换挂机模式 -> ${newMode.label}")
+        updateNotification()
+        if (_state.value.vdRunning && botEngine.isRunning() && !userStoppedBot.get()) {
+            launchScriptOnly()
+        }
     }
 
     fun toggleMute() {
@@ -926,12 +949,13 @@ class VirtualDisplayService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val modeTag = s.botMode.shortLabel
         val title = when {
             s.vdRunning && s.lostScore.isNotBlank() ->
-                "副屏 #${s.displayId} · ${s.lostScore} · ${s.currentLevel}"
+                "副屏 #${s.displayId} [$modeTag] · ${s.lostScore} · ${s.currentLevel}"
             s.vdRunning ->
-                "虚拟副屏 #${s.displayId} 运行中 (${s.backendKind})"
-            else -> "AutoEasyPubgm 待机"
+                "虚拟副屏 #${s.displayId} · $modeTag (${s.backendKind})"
+            else -> "AutoEasyPubgm 待机 · $modeTag"
         }
         val text = when {
             s.scriptPaused -> "原生托管已暂停（点击查看副屏手操）"

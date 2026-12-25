@@ -19,6 +19,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.easypubgm.autoeasypubgm.AppConfig
+import com.easypubgm.autoeasypubgm.BotMode
 import com.easypubgm.autoeasypubgm.PrivilegeMode
 import com.easypubgm.autoeasypubgm.R
 import com.easypubgm.autoeasypubgm.ResolutionPreset
@@ -309,7 +310,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshProfileSummary() {
         val c = config.load()
-        val parts = mutableListOf("${c.resolution.width}×${c.resolution.height} ${c.fps.toInt()}fps")
+        val parts = mutableListOf(
+            c.botMode.shortLabel,
+            "${c.resolution.width}×${c.resolution.height} ${c.fps.toInt()}fps"
+        )
         parts.add(if (c.muteGameAudio) "独立音量静音" else "保留游戏声音")
         parts.add(if (c.throttleGameCpu) "低功耗限频" else "不限频")
         binding.tvProfileSummary.text = parts.joinToString(" · ")
@@ -385,6 +389,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val rgBotMode = view.findViewById<RadioGroup>(R.id.rgBotMode)
+        when (current.botMode) {
+            BotMode.DROP_SCORE -> rgBotMode.check(R.id.rbModeDropScore)
+            BotMode.BLACK_ROOM -> rgBotMode.check(R.id.rbModeBlackRoom)
+        }
+
         val swMute = view.findViewById<SwitchMaterial>(R.id.swMuteAudio).apply { isChecked = current.muteGameAudio }
         val swAutoBot = view.findViewById<SwitchMaterial>(R.id.swAutoStartScript).apply { isChecked = current.autoStartBot }
         val swAutoPause = view.findViewById<SwitchMaterial>(R.id.swAutoPauseTouch).apply { isChecked = current.autoPauseOnManualTouch }
@@ -397,6 +407,10 @@ class MainActivity : AppCompatActivity() {
             .setView(view)
             .setNegativeButton("取消", null)
             .setPositiveButton("保存") { _, _ ->
+                val chosenMode = when (rgBotMode.checkedRadioButtonId) {
+                    R.id.rbModeBlackRoom -> BotMode.BLACK_ROOM
+                    else -> BotMode.DROP_SCORE
+                }
                 val privMode = when (rgPriv.checkedRadioButtonId) {
                     R.id.rbPrivShizuku -> PrivilegeMode.SHIZUKU
                     R.id.rbPrivRoot -> PrivilegeMode.ROOT
@@ -413,6 +427,7 @@ class MainActivity : AppCompatActivity() {
                 val chosenRes = ResolutionPreset.fromId(resId)
                 val needRestart = VirtualDisplayService.state.value.vdRunning &&
                     (privMode != current.privilegeMode || chosenRes.id != current.resolution.id)
+                val modeChanged = chosenMode != current.botMode
                 config.save(
                     current.copy(
                         privilegeMode = privMode,
@@ -423,13 +438,21 @@ class MainActivity : AppCompatActivity() {
                         autoPauseOnManualTouch = swAutoPause.isChecked,
                         spawnEmoteEnabled = swSpawnEmote.isChecked,
                         autoLobbySetupEnabled = swAutoLobbySetup.isChecked,
-                        throttleGameCpu = swThrottleGameCpu.isChecked
+                        throttleGameCpu = swThrottleGameCpu.isChecked,
+                        botMode = chosenMode
                     )
                 )
+                if (modeChanged) {
+                    VirtualDisplayService.instance?.onBotModeChanged(chosenMode)
+                }
                 refreshPrivilegeBadge()
                 Toast.makeText(
                     this,
-                    if (needRestart) "设置已保存，重启虚拟屏后生效" else "设置已保存",
+                    when {
+                        needRestart -> "设置已保存，重启虚拟屏后生效"
+                        modeChanged && VirtualDisplayService.state.value.botRunning -> "已切换至${chosenMode.shortLabel}并重启托管"
+                        else -> "设置已保存"
+                    },
                     Toast.LENGTH_SHORT
                 ).show()
             }

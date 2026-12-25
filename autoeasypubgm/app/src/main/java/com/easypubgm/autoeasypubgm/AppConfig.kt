@@ -2,6 +2,16 @@ package com.easypubgm.autoeasypubgm
 
 import android.content.Context
 
+enum class BotMode(val value: String, val label: String, val shortLabel: String) {
+    DROP_SCORE("drop_score", "常规掉分（海岛速沉降段）", "掉分模式"),
+    BLACK_ROOM("black_room", "小黑屋刷时长（局内活跃移动）", "小黑屋模式");
+
+    companion object {
+        fun fromValue(v: String?): BotMode =
+            entries.firstOrNull { it.value == v } ?: DROP_SCORE
+    }
+}
+
 enum class PrivilegeMode(val value: String, val label: String) {
     AUTO("auto", "自动（优先 Shizuku，回退 Root）"),
     ROOT("root", "仅 Root (UID 0)"),
@@ -58,7 +68,8 @@ data class AppSettings(
     val autoPauseOnManualTouch: Boolean,
     val spawnEmoteEnabled: Boolean = true,
     val autoLobbySetupEnabled: Boolean = true,
-    val throttleGameCpu: Boolean = true
+    val throttleGameCpu: Boolean = true,
+    val botMode: BotMode = BotMode.DROP_SCORE
 )
 
 class AppConfig(context: Context) {
@@ -77,7 +88,8 @@ class AppConfig(context: Context) {
             autoPauseOnManualTouch = prefs.getBoolean(KEY_AUTO_PAUSE_TOUCH, true),
             spawnEmoteEnabled = prefs.getBoolean(KEY_SPAWN_EMOTE_ENABLED, true),
             autoLobbySetupEnabled = prefs.getBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, true),
-            throttleGameCpu = prefs.getBoolean(KEY_THROTTLE_GAME_CPU, true)
+            throttleGameCpu = prefs.getBoolean(KEY_THROTTLE_GAME_CPU, true),
+            botMode = BotMode.fromValue(prefs.getString(KEY_BOT_MODE, BotMode.DROP_SCORE.value))
         )
     }
 
@@ -92,6 +104,7 @@ class AppConfig(context: Context) {
             .putBoolean(KEY_SPAWN_EMOTE_ENABLED, settings.spawnEmoteEnabled)
             .putBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, settings.autoLobbySetupEnabled)
             .putBoolean(KEY_THROTTLE_GAME_CPU, settings.throttleGameCpu)
+            .putString(KEY_BOT_MODE, settings.botMode.value)
             .apply()
     }
 
@@ -113,6 +126,7 @@ class AppConfig(context: Context) {
         private const val KEY_SPAWN_EMOTE_ENABLED = "spawn_emote_enabled"
         private const val KEY_AUTO_LOBBY_SETUP_ENABLED = "auto_lobby_setup_enabled"
         private const val KEY_THROTTLE_GAME_CPU = "throttle_game_cpu"
+        private const val KEY_BOT_MODE = "bot_mode"
         private const val KEY_AUDIO_MUTED_DIRTY = "audio_muted_dirty"
 
         const val PUBGM_PKG = "com.tencent.tmgp.pubgmhd"
