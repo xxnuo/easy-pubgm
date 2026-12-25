@@ -41,6 +41,16 @@ class NativeBotEngine(
         fun onStatus(text: String)
         fun onScoreUpdated(totalLostScore: Int, currentLevel: String)
         fun onLog(msg: String)
+        fun onStuckRecoveryRequested(reason: String) {}
+    }
+
+    internal enum class EscapeAction {
+        TOP_RIGHT_CLOSE_X,
+        SEND_BACK,
+        TOP_LEFT_BACK,
+        BOTTOM_CANCEL_OR_EDGE,
+        DOUBLE_BACK_OR_CORNER_X,
+        STANDARD_CLOSE_X
     }
 
     private enum class BotState {
@@ -61,6 +71,7 @@ class NativeBotEngine(
     private val sessionSeq = AtomicInteger(0)
 
     @Volatile private var lastHeartbeatMs: Long = 0L
+    @Volatile private var lastProgressMs: Long = 0L
     @Volatile private var botThread: Thread? = null
     @Volatile private var sprintThread: Thread? = null
     @Volatile private var activeClient: DaemonClient? = null
@@ -81,6 +92,10 @@ class NativeBotEngine(
     private var mapSetupDone: Boolean = false
     private var unknownDetectTicks: Int = 0
     private var activityPopupClicks: Int = 0
+    private var overlayEscapeRound: Int = 0
+    private var detectStuckSinceMs: Long = 0L
+    private var backTriggeredExitGame: Boolean = false
+    private var settlementNoProgressRounds: Int = 0
     private var groundStreak: Int = 0
     private var hasActiveMatch: Boolean = false
     private var lastTipText: String = ""
@@ -101,6 +116,10 @@ class NativeBotEngine(
         mapSetupDone = false
         unknownDetectTicks = 0
         activityPopupClicks = 0
+        overlayEscapeRound = 0
+        detectStuckSinceMs = 0L
+        backTriggeredExitGame = false
+        settlementNoProgressRounds = 0
         groundStreak = 0
         hasActiveMatch = false
         lastTipText = ""
@@ -109,6 +128,7 @@ class NativeBotEngine(
         paused.set(false)
         running.set(true)
         touchHeartbeat()
+        markProgress()
 
         callbacks.onStateChanged(true, false)
         if (totalLostScore != 0 || currentLevel.isNotEmpty()) {
@@ -132,6 +152,7 @@ class NativeBotEngine(
             tip("已暂停托管")
         } else {
             touchHeartbeat()
+            markProgress()
             tip("已恢复托管")
         }
         callbacks.onStateChanged(true, paused)
@@ -165,10 +186,33 @@ class NativeBotEngine(
 
     fun getLastHeartbeatMs(): Long = lastHeartbeatMs
 
+    fun getLastProgressMs(): Long = lastProgressMs
+
+    fun resetProgressWatchdog() {
+        val now = nowMs()
+        lastProgressMs = now
+        detectStuckSinceMs = 0L
+        overlayEscapeRound = 0
+        backTriggeredExitGame = false
+        settlementNoProgressRounds = 0
+    }
+
     private fun nowMs(): Long = System.currentTimeMillis()
 
     private fun touchHeartbeat() {
         lastHeartbeatMs = nowMs()
+    }
+
+    private fun markProgress() {
+        lastProgressMs = nowMs()
+    }
+
+    private fun clearDetectStuckState() {
+        unknownDetectTicks = 0
+        activityPopupClicks = 0
+        overlayEscapeRound = 0
+        detectStuckSinceMs = 0L
+        backTriggeredExitGame = false
     }
 
     private fun shouldStop(): Boolean = stopFlag.get() || Thread.currentThread().isInterrupted
@@ -1318,11 +1362,201 @@ class NativeBotEngine(
         return leftBright >= 0.20 && rightYellow >= 0.15
     }
 
+    private fun logStuckScreenSummary(frame: FrameBuffer, tag: String) {
+        val top = ocrDetect(frame, frame.normRect(0.0, 0.0, 1.0, 0.18), maxSideLen = 640, upscaleForLowRes = true)
+        val mid = ocrDetect(frame, frame.normRect(0.15, 0.25, 0.70, 0.50), maxSideLen = 640, upscaleForLowRes = true)
+        val bot = ocrDetect(frame, frame.normRect(0.0, 0.78, 1.0, 0.22), maxSideLen = 640, upscaleForLowRes = true)
+        val summary = (top + mid + bot)
+            .map { it.label.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(16)
+            .joinToString(" | ")
+        log("[$tag] round=$overlayEscapeRound backExit=$backTriggeredExitGame texts=${summary.ifEmpty { "(none)" }}")
+    }
+
+    private fun requestStuckRecoveryIfExpired(frame: FrameBuffer, reason: String): Boolean {
+        val now = nowMs()
+        if (detectStuckSinceMs == 0L) {
+            detectStuckSinceMs = now
+            return false
+        }
+        val stuckMs = now - detectStuckSinceMs
+        if (stuckMs >= DETECT_STUCK_RECOVERY_MS && overlayEscapeRound >= DETECT_STUCK_MIN_ROUNDS) {
+            logStuckScreenSummary(frame, "STUCK_RECOVER")
+            log("[RECOVER] $reason stuck=${stuckMs / 1000L}s rounds=$overlayEscapeRound -> requesting game relaunch")
+            tip("界面卡死，正在重拉游戏")
+            detectStuckSinceMs = now
+            overlayEscapeRound = 0
+            backTriggeredExitGame = false
+            callbacks.onStuckRecoveryRequested("$reason (${stuckMs / 1000L}s)")
+            sleepCancelable(2500L)
+            return true
+        }
+        return false
+    }
+
+    private fun runProgressiveEscapeStep(frame: FrameBuffer, reason: String) {
+        if (detectStuckSinceMs == 0L) detectStuckSinceMs = nowMs()
+        if (requestStuckRecoveryIfExpired(frame, reason)) return
+
+        val round = overlayEscapeRound++
+        if (round == 0 || round % 3 == 0) {
+            logStuckScreenSummary(frame, "STUCK_DIAG")
+        }
+        val action = selectEscapeAction(round, backTriggeredExitGame)
+        when (action) {
+            EscapeAction.TOP_RIGHT_CLOSE_X -> {
+                val fbClose = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.75, 0.01, 0.24, 0.18))
+                if (fbClose != null) {
+                    tip("尝试关闭未知覆盖页")
+                    clickPoint(fbClose.x, fbClose.y, maxOffset = 4, clickTime = 70)
+                    log("[ESCAPE] $reason round=$round action=TOP_RIGHT_CLOSE_X at (${fbClose.x},${fbClose.y})")
+                } else {
+                    val tlBack = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.01, 0.01, 0.13, 0.14))
+                        ?: Point2i((screenW * 0.045).roundToInt(), (screenH * 0.055).roundToInt())
+                    tip("尝试左上返回关闭页面")
+                    clickPoint(tlBack.x, tlBack.y, maxOffset = 4, clickTime = 70)
+                    log("[ESCAPE] $reason round=$round action=TOP_LEFT_BACK_FALLBACK at (${tlBack.x},${tlBack.y})")
+                }
+            }
+            EscapeAction.SEND_BACK -> {
+                runCatching { activeClient?.sendKey(4) }
+                tip("尝试返回关闭未知页")
+                log("[ESCAPE] $reason round=$round action=SEND_BACK")
+            }
+            EscapeAction.TOP_LEFT_BACK -> {
+                val tlBack = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.01, 0.01, 0.13, 0.14))
+                    ?: Point2i((screenW * 0.045).roundToInt(), (screenH * 0.055).roundToInt())
+                tip("尝试左上返回关闭页面")
+                clickPoint(tlBack.x, tlBack.y, maxOffset = 4, clickTime = 70)
+                log("[ESCAPE] $reason round=$round action=TOP_LEFT_BACK at (${tlBack.x},${tlBack.y})")
+            }
+            EscapeAction.BOTTOM_CANCEL_OR_EDGE -> {
+                if (hasBottomWhiteYellowModal(frame)) {
+                    tip("尝试关闭未知弹窗")
+                    clickNormalized(0.370, 0.905, maxOffset = 4, clickTime = 70)
+                    log("[ESCAPE] $reason round=$round action=BOTTOM_LEFT_CANCEL")
+                } else {
+                    val nx = if ((round / 6) % 2 == 0) 0.965 else 0.035
+                    tip("点击边缘关闭浮窗")
+                    clickNormalized(nx, 0.500, maxOffset = 4, clickTime = 70)
+                    log("[ESCAPE] $reason round=$round action=EDGE_TAP nx=$nx")
+                }
+            }
+            EscapeAction.DOUBLE_BACK_OR_CORNER_X -> {
+                if (!backTriggeredExitGame) {
+                    runCatching { activeClient?.sendKey(4) }
+                    sleepCancelable(320L)
+                    runCatching { activeClient?.sendKey(4) }
+                    tip("连续返回退出覆盖页")
+                    log("[ESCAPE] $reason round=$round action=DOUBLE_BACK")
+                } else {
+                    tip("尝试右上角关闭页面")
+                    clickNormalized(0.946, 0.052, maxOffset = 4, clickTime = 70)
+                    log("[ESCAPE] $reason round=$round action=CORNER_X_FALLBACK")
+                }
+            }
+            EscapeAction.STANDARD_CLOSE_X -> {
+                val useOuter = (round / 6) % 2 == 0
+                val nx = if (useOuter) 0.946 else 0.851
+                val ny = if (useOuter) 0.045 else 0.100
+                tip("尝试关闭覆盖页")
+                clickNormalized(nx, ny, maxOffset = 4, clickTime = 70)
+                log("[ESCAPE] $reason round=$round action=STANDARD_CLOSE_X ($nx,$ny)")
+            }
+        }
+    }
+
+    private fun dismissChatOrAssistantIfAny(
+        frame: FrameBuffer,
+        tlRes: List<OcrBox>,
+        bannerRes: List<OcrBox>,
+        popRes: List<OcrBox>
+    ): Boolean {
+        val chatBotRes = ocrDetect(frame, frame.normRect(0.05, 0.78, 0.90, 0.22), maxSideLen = 640, upscaleForLowRes = true)
+        val combined = ArrayList<OcrBox>(tlRes.size + bannerRes.size + popRes.size + chatBotRes.size)
+        combined.addAll(tlRes)
+        combined.addAll(bannerRes)
+        combined.addAll(popRes)
+        combined.addAll(chatBotRes)
+        if (!isChatOrAssistantScreen(combined)) return false
+
+        if (detectStuckSinceMs == 0L) detectStuckSinceMs = nowMs()
+        if (requestStuckRecoveryIfExpired(frame, "chat_assistant_overlay")) return true
+
+        val topBarRes = ocrDetect(frame, frame.normRect(0.0, 0.0, 1.0, 0.16), maxSideLen = 640, upscaleForLowRes = true)
+        val closeTextBtn = findMatch(topBarRes, "返回大厅|退出对话|结束对话|关闭|退出|返回")
+        if (closeTextBtn != null && overlayEscapeRound < 2) {
+            overlayEscapeRound++
+            tip("关闭聊天助手: ${closeTextBtn.label}")
+            clickMatch(closeTextBtn, maxOffset = 4, clickTime = 70)
+            log("[CHAT] dismissed via top button '${closeTextBtn.label}' at (${closeTextBtn.cx},${closeTextBtn.cy}) round=$overlayEscapeRound")
+            return true
+        }
+
+        // Chat/AI pages typically have top-left back arrow or close via BACK key (double-BACK if IME is up)
+        val round = overlayEscapeRound++
+        if (round == 0 || round % 3 == 0) {
+            logStuckScreenSummary(frame, "CHAT_OVERLAY")
+        }
+        when (round % 5) {
+            0 -> {
+                if (!backTriggeredExitGame) {
+                    runCatching { activeClient?.sendKey(4) }
+                    tip("返回关闭聊天助手")
+                    log("[CHAT] sent BACK to dismiss chat/assistant round=$round")
+                } else {
+                    val tlBack = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.01, 0.01, 0.13, 0.14))
+                        ?: Point2i((screenW * 0.045).roundToInt(), (screenH * 0.055).roundToInt())
+                    tip("点击左上返回关闭聊天")
+                    clickPoint(tlBack.x, tlBack.y, maxOffset = 4, clickTime = 70)
+                    log("[CHAT] clicked top-left back at (${tlBack.x},${tlBack.y}) round=$round")
+                }
+            }
+            1 -> {
+                val tlBack = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.01, 0.01, 0.13, 0.14))
+                    ?: Point2i((screenW * 0.045).roundToInt(), (screenH * 0.055).roundToInt())
+                tip("点击左上返回关闭聊天")
+                clickPoint(tlBack.x, tlBack.y, maxOffset = 4, clickTime = 70)
+                log("[CHAT] clicked top-left back at (${tlBack.x},${tlBack.y}) round=$round")
+            }
+            2 -> {
+                val trClose = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.84, 0.01, 0.15, 0.14))
+                    ?: Point2i((screenW * 0.946).roundToInt(), (screenH * 0.052).roundToInt())
+                tip("点击右上关闭聊天")
+                clickPoint(trClose.x, trClose.y, maxOffset = 4, clickTime = 70)
+                log("[CHAT] clicked top-right close at (${trClose.x},${trClose.y}) round=$round")
+            }
+            3 -> {
+                if (!backTriggeredExitGame) {
+                    runCatching { activeClient?.sendKey(4) }
+                    sleepCancelable(320L)
+                    runCatching { activeClient?.sendKey(4) }
+                    tip("连续返回关闭聊天与键盘")
+                    log("[CHAT] sent double BACK to dismiss IME + chat round=$round")
+                } else {
+                    tip("点击右侧空白关闭聊天")
+                    clickNormalized(0.965, 0.500, maxOffset = 4, clickTime = 70)
+                    log("[CHAT] clicked right edge fallback round=$round")
+                }
+            }
+            else -> {
+                tip("点击边缘收起聊天窗口")
+                clickNormalized(0.965, 0.500, maxOffset = 4, clickTime = 70)
+                log("[CHAT] clicked right edge to close chat drawer round=$round")
+            }
+        }
+        return true
+    }
+
     private fun dismissStartupOverlayIfAny(
         frame: FrameBuffer,
         tlRes: List<OcrBox>,
         bannerRes: List<OcrBox> = emptyList()
     ): BotState? {
+        if (detectStuckSinceMs == 0L) detectStuckSinceMs = nowMs()
+
         // 1. Foreground modal dialog FIRST (before promo-btn check so dimmed background "立即前往" cannot swallow it)
         val popRes = ocrDetect(frame, frame.normRect(0.22, 0.28, 0.56, 0.55), maxSideLen = 640, upscaleForLowRes = true)
         val confirmBtn = findMatch(popRes, "确定")
@@ -1331,9 +1565,10 @@ class NativeBotEngine(
         val isExitGamePrompt = !isExitMatchPrompt && findMatch(popRes, "退出游戏|离开游戏|确认退出") != null
         if (isExitGamePrompt && cancelBtn != null) {
             activityPopupClicks = 0
+            backTriggeredExitGame = true
             tip("取消退出游戏弹窗")
             clickMatch(cancelBtn, maxOffset = 6, clickTime = 70)
-            log("[STARTUP] cancelled exit-game prompt")
+            log("[STARTUP] cancelled exit-game prompt (backTriggeredExitGame=true, escapeRound=$overlayEscapeRound)")
             return BotState.DETECT
         }
         val isReconnectPrompt = findMatch(popRes, "重新进入竞赛|重新连接|重连|重新进入") != null
@@ -1352,10 +1587,16 @@ class NativeBotEngine(
         }
         if (!isExitGamePrompt && confirmBtn != null && (isReconnectPrompt || isExitMatchPrompt || (cancelBtn != null && centerBright > 0.4))) {
             activityPopupClicks = 0
+            overlayEscapeRound++
             tip("处理弹窗: ${confirmBtn.label}")
             clickMatch(confirmBtn, maxOffset = 6, clickTime = 70)
             log("[STARTUP] dismissed foreground modal: ${confirmBtn.label} reconnect=$isReconnectPrompt exitMatch=$isExitMatchPrompt centerBright=${fmt(centerBright, 2)}")
-            return if (isReconnectPrompt || isExitMatchPrompt || !hasActiveMatch) BotState.DETECT else BotState.SETTLEMENT
+            return BotState.DETECT
+        }
+
+        // 1.5 Chat / AI assistant / robot conversation overlay (before dimmed-lobby / promo checks!)
+        if (dismissChatOrAssistantIfAny(frame, tlRes, bannerRes, popRes)) {
+            return BotState.DETECT
         }
 
         // 2. Left side of share ranking bar (right 0.35..1.0 was already checked by handleDetect's botRes)
@@ -1369,12 +1610,17 @@ class NativeBotEngine(
         // 3. Announcement popup
         val annRes = ocrDetect(frame, frame.normRect(0.15, 0.08, 0.35, 0.38), maxSideLen = 640, upscaleForLowRes = true)
         if (findMatch(annRes, "更新公告|历史修复公告|公告") != null) {
+            if (overlayEscapeRound >= 3) {
+                runProgressiveEscapeStep(frame, "announcement_stuck")
+                return BotState.DETECT
+            }
             activityPopupClicks = 0
+            overlayEscapeRound++
             val annX = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.75, 0.11, 0.10, 0.10))
                 ?: Point2i((screenW * 0.797).roundToInt(), (screenH * 0.157).roundToInt())
             tip("关闭公告弹窗")
             clickPoint(annX.x, annX.y, maxOffset = 4, clickTime = 70)
-            log("[STARTUP] closed announcement popup at (${annX.x},${annX.y})")
+            log("[STARTUP] closed announcement popup at (${annX.x},${annX.y}) round=$overlayEscapeRound")
             return BotState.DETECT
         }
 
@@ -1382,6 +1628,11 @@ class NativeBotEngine(
         val isTournamentLive = findMatch(bannerRes, "总决赛|比赛时间|全国大赛|赛事直播|冠军赛|职业联赛") != null
         if (isTournamentLive) {
             activityPopupClicks++
+            if (overlayEscapeRound >= 3) {
+                runProgressiveEscapeStep(frame, "tournament_live_stuck")
+                return BotState.DETECT
+            }
+            overlayEscapeRound++
             if (hasBottomWhiteYellowModal(frame) && activityPopupClicks % 2 == 1) {
                 tip("关闭赛事弹窗")
                 clickNormalized(0.370, 0.905, maxOffset = 4, clickTime = 70)
@@ -1413,10 +1664,16 @@ class NativeBotEngine(
             val popupBtn = findMatch(popRes, pattern)
             if (popupBtn != null) {
                 activityPopupClicks = 0
+                overlayEscapeRound++
                 tip("处理弹窗: ${popupBtn.label}")
                 clickMatch(popupBtn, maxOffset = 6, clickTime = 70)
-                log("[STARTUP] dismissed prompt: ${popupBtn.label} ignorePromo=$ignorePromo")
-                return if (hasActiveMatch && !isReconnectPrompt) BotState.SETTLEMENT else BotState.DETECT
+                log("[STARTUP] dismissed prompt: ${popupBtn.label} ignorePromo=$ignorePromo round=$overlayEscapeRound")
+                val isSettleAction = Regex("返回大厅|退出观战|继续").containsMatchIn(popupBtn.label)
+                return if (hasActiveMatch && !isReconnectPrompt && isSettleAction && settlementNoProgressRounds < 2) {
+                    BotState.SETTLEMENT
+                } else {
+                    BotState.DETECT
+                }
             }
         }
 
@@ -1426,6 +1683,11 @@ class NativeBotEngine(
         val hasNoMoreToday = findMatch(brRes, "今日内不再弹出|不再提示|点击空白处关闭") != null
         if (isDimmedLobby || hasNoMoreToday || hasPromoBtn) {
             activityPopupClicks++
+            if (activityPopupClicks >= 4 || overlayEscapeRound >= 3) {
+                runProgressiveEscapeStep(frame, "dimmed_lobby_popup")
+                return BotState.DETECT
+            }
+            overlayEscapeRound++
             val actX = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.78, 0.04, 0.16, 0.16))
                 ?: Point2i((screenW * 0.851).roundToInt(), (screenH * 0.100).roundToInt())
             tip("关闭活动弹窗")
@@ -1441,26 +1703,33 @@ class NativeBotEngine(
             isActCenter = findMatch(welfareRes, "重磅福利|玩法福利") != null
         }
         if (isActCenter) {
+            if (overlayEscapeRound >= 3) {
+                runProgressiveEscapeStep(frame, "activity_center_stuck")
+                return BotState.DETECT
+            }
             activityPopupClicks = 0
+            overlayEscapeRound++
             val fullX = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.91, 0.01, 0.08, 0.09))
                 ?: Point2i((screenW * 0.946).roundToInt(), (screenH * 0.042).roundToInt())
             tip("关闭活动中心")
             clickPoint(fullX.x, fullX.y, maxOffset = 4, clickTime = 70)
-            log("[STARTUP] closed fullscreen activity center at (${fullX.x},${fullX.y})")
+            log("[STARTUP] closed fullscreen activity center at (${fullX.x},${fullX.y}) round=$overlayEscapeRound")
             return BotState.DETECT
         }
 
         if (closeSettingsIfOpened(frame)) {
             activityPopupClicks = 0
-            log("[STARTUP] closed stray settings page")
+            overlayEscapeRound++
+            log("[STARTUP] closed stray settings page round=$overlayEscapeRound")
             return BotState.DETECT
         }
 
         val mapLeftRes = ocrDetect(frame, frame.normRect(0.02, 0.12, 0.30, 0.35), maxSideLen = 640, upscaleForLowRes = true)
         if (findMatch(mapLeftRes, "经典吃鸡") != null) {
             activityPopupClicks = 0
+            overlayEscapeRound++
             clickNormalized(0.946, 0.042, maxOffset = 4, clickTime = 70)
-            log("[STARTUP] closed stray map selector")
+            log("[STARTUP] closed stray map selector round=$overlayEscapeRound")
             return BotState.DETECT
         }
 
@@ -1838,7 +2107,13 @@ class NativeBotEngine(
 
         // 1. Check bottom settlement/share bar first (with low-res 2x upscale)
         val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
-        if (findMatch(botRes, "继续|返回大厅|退出观战|确定|暂不需要") != null) {
+        val strongSettleHit = findMatch(botRes, "返回大厅|退出观战")
+        val softSettleHit = if (strongSettleHit == null && settlementNoProgressRounds < 2) {
+            findMatch(botRes, if (hasActiveMatch) "继续|暂不需要|确定" else "继续|暂不需要")
+        } else {
+            null
+        }
+        if ((strongSettleHit != null || softSettleHit != null) && !isChatOrAssistantScreen(botRes)) {
             unknownDetectTicks = 0
             activityPopupClicks = 0
             log("[STATE] DETECT -> SETTLEMENT (${nowMs() - t0}ms)")
@@ -1855,14 +2130,14 @@ class NativeBotEngine(
         // 2. Check top-left anchors (with low-res 2x upscale)
         val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
         if (findMatch(tlRes, "匹配中") != null) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
             log("[STATE] DETECT -> MATCHING (${nowMs() - t0}ms)")
             return BotState.MATCHING
         }
         if (isLobbyScreen(tlRes, frame)) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
             log("[STATE] DETECT -> LOBBY (${nowMs() - t0}ms)")
             tip("已识别大厅")
             if (!startupGraceDone) {
@@ -1875,27 +2150,30 @@ class NativeBotEngine(
         // 3. Check water buttons
         val wRes = detectWaterButtons(frame, actRoi)
         if (wRes.diveHit != null || wRes.floatHit != null) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
+            markProgress()
             log("[STATE] DETECT -> DIVING (${nowMs() - t0}ms)")
             return BotState.DIVING
         }
 
         // 4. Plane / Flying / Spawn anchors (restricted to real top-left HUD so embedded video popups cannot trigger)
         if (findTopLeftHudMatch(tlRes, "舱内") != null) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
             groundStreak = 0
+            markProgress()
             log("[STATE] DETECT -> ON_PLANE (${nowMs() - t0}ms)")
             return BotState.ON_PLANE
         }
         if (findTopLeftHudMatch(tlRes, "剩余") != null) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
             val midCabinRes = ocrDetect(frame, frame.normRect(0.15, 0.30, 0.40, 0.25), maxSideLen = 640, upscaleForLowRes = true)
             val followBtn = findCancelFollowButton(frame)
             if (findMatch(midCabinRes, "舱内") != null || findLeaveButton(frame, false) != null || followBtn != null) {
                 groundStreak = 0
+                markProgress()
                 if (followBtn != null) {
                     clickMatch(followBtn, maxOffset = 6, clickTime = 70)
                     log("[STATE] DETECT cancelled teammate follow -> ON_PLANE")
@@ -1907,6 +2185,7 @@ class NativeBotEngine(
             }
             if (hasPositiveAirborneHud(frame)) {
                 groundStreak = 0
+                markProgress()
                 log("[STATE] DETECT -> FLYING (${nowMs() - t0}ms)")
                 return BotState.FLYING
             }
@@ -1922,8 +2201,9 @@ class NativeBotEngine(
         }
         groundStreak = 0
         if (findTopLeftHudMatch(tlRes, "人数") != null) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
+            markProgress()
             log("[STATE] DETECT -> SPAWN_ISLAND (${nowMs() - t0}ms)")
             return BotState.SPAWN_ISLAND
         }
@@ -1931,13 +2211,15 @@ class NativeBotEngine(
         // 5. Figure-1 fix: fast center-top banner check BEFORE heavy multi-ROI popup dismissal
         val bannerRes = ocrDetect(frame, bannerRoi, maxSideLen = 640, upscaleForLowRes = true)
         if (bannerRes.any { SPAWN_BANNER_RE.containsMatchIn(it.label) }) {
-            unknownDetectTicks = 0
-            activityPopupClicks = 0
+            clearDetectStuckState()
+            settlementNoProgressRounds = 0
+            markProgress()
             log("[STATE] DETECT -> SPAWN_ISLAND (banner, ${nowMs() - t0}ms)")
             return BotState.SPAWN_ISLAND
         }
 
-        // 6. Startup overlays / popups / stray pages
+        // 6. Startup overlays / popups / chat assistant / stray pages
+        if (detectStuckSinceMs == 0L) detectStuckSinceMs = nowMs()
         val overlayAction = dismissStartupOverlayIfAny(frame, tlRes, bannerRes)
         if (overlayAction == BotState.SETTLEMENT) {
             unknownDetectTicks = 0
@@ -1950,28 +2232,11 @@ class NativeBotEngine(
             return BotState.DETECT
         }
 
-        // 7. Unknown fallback probe every 8 ticks (close-X -> left bottom cancel -> BACK key)
+        // 7. Unknown fallback progressive escape every 6 ticks
         unknownDetectTicks++
-        if (unknownDetectTicks >= 8) {
+        if (unknownDetectTicks >= 6) {
             unknownDetectTicks = 0
-            val fbClose = VisionPrimitives.findBrightCloseX(frame, frame.normRect(0.75, 0.01, 0.24, 0.18))
-            if (fbClose != null) {
-                log("[DETECT] unknown screen fallback close X at (${fbClose.x},${fbClose.y})")
-                tip("尝试关闭未知覆盖页")
-                clickPoint(fbClose.x, fbClose.y, maxOffset = 4, clickTime = 70)
-                sleepCancelable(700L)
-                return BotState.DETECT
-            }
-            if (hasBottomWhiteYellowModal(frame)) {
-                log("[DETECT] unknown modal fallback left cancel button")
-                tip("尝试关闭未知弹窗")
-                clickNormalized(0.370, 0.905, maxOffset = 4, clickTime = 70)
-                sleepCancelable(700L)
-                return BotState.DETECT
-            }
-            runCatching { activeClient?.sendKey(4) }
-            tip("尝试返回关闭未知页")
-            log("[DETECT] unknown screen fallback BACK key")
+            runProgressiveEscapeStep(frame, "unknown_screen")
             sleepCancelable(700L)
             return BotState.DETECT
         }
@@ -1992,7 +2257,6 @@ class NativeBotEngine(
         pendingWaterButtons = null
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
-        hasActiveMatch = true
         tip("准备开始游戏")
 
         val frame = capture() ?: run {
@@ -2000,13 +2264,18 @@ class NativeBotEngine(
             return BotState.DETECT
         }
         val tlRes = ocrDetect(frame, frame.normRect(0.0, 0.0, 0.34, 0.36), maxSideLen = 640, upscaleForLowRes = true)
+        if (findMatch(tlRes, "匹配中") != null) {
+            hasActiveMatch = true
+            return BotState.MATCHING
+        }
+        if (!isLobbyScreen(tlRes, frame)) {
+            log("[LOBBY] lobby obscured or dimmed before clicking start -> DETECT")
+            return BotState.DETECT
+        }
         val startBtn = findMatch(tlRes, "开始游戏")
         if (startBtn != null) {
             clickMatch(startBtn, maxOffset = 8, clickTime = 70)
             sleepCancelable(750L)
-            return BotState.MATCHING
-        }
-        if (findMatch(tlRes, "匹配中") != null) {
             return BotState.MATCHING
         }
         return BotState.DETECT
@@ -2070,6 +2339,10 @@ class NativeBotEngine(
             } else if (matchingBtn != null) {
                 startClicks = 0
                 missedFrames = 0
+                hasActiveMatch = true
+                if (!inMatchingQueue) {
+                    markProgress()
+                }
                 inMatchingQueue = true
                 if (nowMs() - matchStartAt > REMATCH_TIMEOUT_MS) {
                     tip("匹配超时重排")
@@ -2096,6 +2369,8 @@ class NativeBotEngine(
 
     private fun handleSpawnIsland(): BotState {
         tip("出生岛等待登机")
+        hasActiveMatch = true
+        markProgress()
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
         val enterAt = nowMs()
@@ -2180,6 +2455,7 @@ class NativeBotEngine(
         scoreRecordedForMatch = false
         levelRecordedForMatch = false
         hasActiveMatch = true
+        markProgress()
 
         // 1. Pre-map compass heading sampling
         val cpSamples = ArrayList<Double>(4)
@@ -2473,6 +2749,11 @@ class NativeBotEngine(
 
         try {
             while (!shouldStop()) {
+                val flyElapsed = nowMs() - flyStartAt
+                if (flyElapsed > 105_000L) {
+                    log("[WARN] flying timeout 105s -> DETECT")
+                    return BotState.DETECT
+                }
                 val frame = capture() ?: run {
                     sleepCancelable(400L)
                     continue
@@ -2480,10 +2761,10 @@ class NativeBotEngine(
                 val wRes = detectWaterButtons(frame, actRoi)
                 if (wRes.diveHit != null || wRes.floatHit != null) {
                     pendingWaterButtons = wRes
+                    markProgress()
                     log("[FLY] water detected in ${fmt((nowMs() - flyStartAt) / 1000.0, 1)}s dive=${wRes.diveHit != null} float=${wRes.floatHit != null} -> DIVING")
                     return BotState.DIVING
                 }
-                val flyElapsed = nowMs() - flyStartAt
                 if (flyElapsed >= 15_000L && (botTick++ % 2 == 0)) {
                     val botRes = ocrDetect(frame, botRoi, maxSideLen = 640, upscaleForLowRes = true)
                     if (findMatch(botRes, "继续|分享名次|退出观战|返回大厅") != null) {
@@ -2678,6 +2959,7 @@ class NativeBotEngine(
     }
 
     private fun handleDiving(): BotState {
+        markProgress()
         performSubmergeOnce()
         tip("水下静止等待成盒")
         val diveStartAt = nowMs()
@@ -2693,11 +2975,15 @@ class NativeBotEngine(
         var diffSkips = 0
 
         while (!shouldStop()) {
+            val elapsed = nowMs() - diveStartAt
+            if (elapsed > 110_000L) {
+                log("[WARN] diving timeout 110s -> DETECT")
+                return BotState.DETECT
+            }
             val frame = capture() ?: run {
                 sleepCancelable(600L)
                 continue
             }
-            val elapsed = nowMs() - diveStartAt
             val maxSkips = when {
                 elapsed < 25_000L -> 2
                 elapsed < 45_000L -> 1
@@ -2761,10 +3047,23 @@ class NativeBotEngine(
         val scoreMaxSide = max(1280, screenW)
         val popupRoi = normRect(0.22, 0.28, 0.56, 0.52)
         var idleTicks = 0
+        var sawRealSettlement = false
 
         while (!shouldStop()) {
-            if (nowMs() - settleStartAt > 90_000L) {
-                log("[WARN] settlement timeout -> DETECT")
+            val settleElapsed = nowMs() - settleStartAt
+            val settleLimit = if (sawRealSettlement) 90_000L else 35_000L
+            if (settleElapsed > settleLimit) {
+                if (!sawRealSettlement) {
+                    settlementNoProgressRounds++
+                    log("[WARN] settlement timeout (${settleLimit / 1000L}s) without progress rounds=$settlementNoProgressRounds -> DETECT")
+                    if (settlementNoProgressRounds >= 2) {
+                        settlementNoProgressRounds = 0
+                        callbacks.onStuckRecoveryRequested("settlement loop without progress")
+                        sleepCancelable(2500L)
+                    }
+                } else {
+                    log("[WARN] settlement timeout -> DETECT")
+                }
                 return BotState.DETECT
             }
             val frame = capture() ?: run {
@@ -2780,6 +3079,10 @@ class NativeBotEngine(
 
             if (btn != null) {
                 idleTicks = 0
+                if (Regex("返回大厅|退出观战").containsMatchIn(btn.label)) {
+                    sawRealSettlement = true
+                    markProgress()
+                }
                 if (!scoreRecordedForMatch || !levelRecordedForMatch) {
                     val infoRes = ocrDetect(frame, scoreRoi, maxSideLen = scoreMaxSide, upscaleForLowRes = false)
                     logSettleOcr(infoRes)
@@ -2833,6 +3136,8 @@ class NativeBotEngine(
                     }
 
                     if (updated) {
+                        sawRealSettlement = true
+                        markProgress()
                         callbacks.onScoreUpdated(totalLostScore, currentLevel)
                     }
                 }
@@ -2847,6 +3152,9 @@ class NativeBotEngine(
             } else {
                 val tlRes = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
                 if (isLobbyScreen(tlRes, frame)) {
+                    clearDetectStuckState()
+                    settlementNoProgressRounds = 0
+                    hasActiveMatch = false
                     tip("已回到大厅")
                     return BotState.LOBBY
                 }
@@ -2865,6 +3173,9 @@ class NativeBotEngine(
                     } else {
                         val tlAcc = ocrDetect(frame, tlRoi, maxSideLen = 640, upscaleForLowRes = true)
                         if (isLobbyScreen(tlAcc, frame)) {
+                            clearDetectStuckState()
+                            settlementNoProgressRounds = 0
+                            hasActiveMatch = false
                             tip("已回到大厅")
                             return BotState.LOBBY
                         }
@@ -2894,6 +3205,46 @@ class NativeBotEngine(
         private const val ROI_DIFF_THRESH = 2.2
         private const val SETTLE_POLL_MS = 320L
         private const val EXIT_PLANE_ANIM_WAIT_MS = 1000L
+        private const val DETECT_STUCK_RECOVERY_MS = 120_000L
+        private const val DETECT_STUCK_MIN_ROUNDS = 8
+
+        private val CHAT_STRONG_RE = Regex(
+            "吉事通|智能助手|AI助手|和平小助手|问问吉莉|随便聊聊|清空对话|开启新对话|新对话|快捷提问|" +
+                "输入消息|输入聊天内容|输入.*问题|按住说话|语音转文字|智能客服|人工客服|猜你想问"
+        )
+        private val CHAT_SOFT_TOKENS = listOf(
+            "吉莉", "光子鸡", "机器人", "发送", "聊天", "回复", "提问", "对话", "助手", "说点什么", "语音输入", "换一换"
+        )
+
+        internal fun isChatOrAssistantScreen(boxes: List<OcrBox>): Boolean {
+            if (boxes.isEmpty()) return false
+            val joined = boxes.joinToString(" ") { it.label }
+            if (CHAT_STRONG_RE.containsMatchIn(joined)) return true
+            var softHits = 0
+            for (tok in CHAT_SOFT_TOKENS) {
+                if (joined.contains(tok)) {
+                    softHits++
+                    if (softHits >= 2) return true
+                }
+            }
+            return false
+        }
+
+        internal fun selectEscapeAction(round: Int, backTriggeredExitGame: Boolean): EscapeAction {
+            val base = when (round % 6) {
+                0 -> EscapeAction.TOP_RIGHT_CLOSE_X
+                1 -> EscapeAction.SEND_BACK
+                2 -> EscapeAction.TOP_LEFT_BACK
+                3 -> EscapeAction.BOTTOM_CANCEL_OR_EDGE
+                4 -> EscapeAction.DOUBLE_BACK_OR_CORNER_X
+                else -> EscapeAction.STANDARD_CLOSE_X
+            }
+            return if (backTriggeredExitGame && base == EscapeAction.SEND_BACK) {
+                EscapeAction.TOP_LEFT_BACK
+            } else {
+                base
+            }
+        }
 
         internal fun landCheckThresholdMs(planMode: String?): Long = when (planMode) {
             "A_VERTICAL_DIVE" -> 38_000L

@@ -136,8 +136,9 @@ class VirtualDisplayService : Service() {
     @Volatile private var lastThrottleRefreshAt: Long = 0L
     @Volatile private var lastWakeLockRenewAt: Long = 0L
     @Volatile private var lastGameLaunchAt: Long = 0L
+    @Volatile private var lastStuckRecoveryAt: Long = 0L
     @Volatile private var gameThrottleApplied: Boolean = false
-    private val logBuffer = ArrayDeque<String>(80)
+    private val logBuffer = ArrayDeque<String>(200)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     override fun onCreate() {
@@ -206,6 +207,10 @@ class VirtualDisplayService : Service() {
 
             override fun onLog(msg: String) {
                 appendLog(msg)
+            }
+
+            override fun onStuckRecoveryRequested(reason: String) {
+                triggerStuckGameRecovery(reason, restartEngine = false)
             }
         })
     }
@@ -737,7 +742,7 @@ class VirtualDisplayService : Service() {
                 }
 
                 val lastHb = botEngine.getLastHeartbeatMs()
-                if (settings.autoStartBot && !userStoppedBot.get() && botEngine.isRunning() &&
+                if (!userStoppedBot.get() && botEngine.isRunning() &&
                     !botEngine.isPaused() && lastHb > 0L && (now - lastHb) > 90_000L
                 ) {
                     appendLog("看门狗: 原生托管超 90s 无心跳，正在重启托管")
@@ -746,6 +751,14 @@ class VirtualDisplayService : Service() {
                     runCatching {
                         botEngine.start(r.client, r.width, r.height) { config.load() }
                     }.onFailure { appendLog("看门狗: 重启托管失败: ${it.message}") }
+                }
+
+                val lastProg = botEngine.getLastProgressMs()
+                if (!userStoppedBot.get() && botEngine.isRunning() &&
+                    !botEngine.isPaused() && lastProg > 0L && (now - lastProg) > PROGRESS_STUCK_TIMEOUT_MS
+                ) {
+                    val stuckSec = (now - lastProg) / 1000L
+                    triggerStuckGameRecovery("超过 ${stuckSec}s 无对局进展", restartEngine = true)
                 }
 
                 if (settings.throttleGameCpu) {
@@ -760,6 +773,52 @@ class VirtualDisplayService : Service() {
                     lastWhitelistRefreshAt = now
                     runCatching { client.whitelistPackages(managedPkgs) }
                 }
+            }
+        }
+    }
+
+    private fun triggerStuckGameRecovery(reason: String, restartEngine: Boolean) {
+        if (serviceStopping.get() || userStoppedBot.get()) return
+        val backend = activeBackend ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastStuckRecoveryAt < STUCK_RECOVERY_COOLDOWN_MS) {
+            appendLog("看门狗: 卡死恢复冷却中，跳过 ($reason)")
+            return
+        }
+        lastStuckRecoveryAt = now
+        botEngine.resetProgressWatchdog()
+        val r = backend.result
+        val settings = config.load()
+        val managedPkgs = listOf(packageName, AppConfig.PUBGM_PKG)
+        serviceScope.launch(Dispatchers.IO) {
+            if (serviceStopping.get() || activeBackend !== backend) return@launch
+            appendLog("看门狗: 检测到界面卡死 ($reason)，正在强杀并重拉和平精英")
+            runCatching { r.client.forceStop(AppConfig.PUBGM_PKG) }
+            delay(500)
+            if (serviceStopping.get() || activeBackend !== backend) return@launch
+            runCatching { r.client.whitelistPackages(managedPkgs) }
+            if (settings.muteGameAudio) {
+                config.setAudioMutedDirty(true)
+                runCatching { r.client.setMuted(AppConfig.PUBGM_PKG, true) }
+            }
+            lastGameLaunchAt = System.currentTimeMillis()
+            val resp = runCatching { r.client.launchComponent(AppConfig.PUBGM_COMPONENT) }.getOrNull()
+            appendLog("看门狗: 卡死恢复重拉和平精英 -> ${resp?.body?.trim()?.replace("\n", " ") ?: "failed"}")
+            if (restartEngine && !userStoppedBot.get() && !serviceStopping.get() && activeBackend === backend) {
+                runCatching { botEngine.stop() }
+                delay(400)
+                runCatching {
+                    botEngine.start(r.client, r.width, r.height) { config.load() }
+                    appendLog("看门狗: 卡死恢复后已重启原生托管")
+                }.onFailure { appendLog("看门狗: 重启托管失败: ${it.message}") }
+            }
+            delay(1500)
+            if (!serviceStopping.get() && activeBackend === backend) {
+                clearGameBoosterIfBgQuietly(r.client)
+            }
+            delay(1500)
+            if (!serviceStopping.get() && activeBackend === backend && config.load().throttleGameCpu) {
+                applyGameThrottleQuietly(r.client, enable = true, logAlways = false)
             }
         }
     }
@@ -820,7 +879,7 @@ class VirtualDisplayService : Service() {
         android.util.Log.i("AutoEasyPubgm", msg)
         val line = "[${timeFmt.format(Date())}] $msg"
         synchronized(logBuffer) {
-            if (logBuffer.size >= 80) logBuffer.removeFirst()
+            if (logBuffer.size >= 200) logBuffer.removeFirst()
             logBuffer.addLast(line)
             val snap = logBuffer.toList()
             _state.update { it.copy(logs = snap) }
@@ -918,6 +977,8 @@ class VirtualDisplayService : Service() {
         private val STATUS_REGEX = Regex("^\\[([^\\]]*)\\]\\[([^\\]]*)\\]\\s*(.*)$")
         private val THAWED_REGEX = Regex("thawed=(\\d+)")
         private val THROTTLE_APPLIED_REGEX = Regex("applied=(\\d+)")
+        private const val PROGRESS_STUCK_TIMEOUT_MS = 360_000L
+        private const val STUCK_RECOVERY_COOLDOWN_MS = 180_000L
 
         private val _state = MutableStateFlow(SessionUiState())
         val state: StateFlow<SessionUiState> = _state.asStateFlow()

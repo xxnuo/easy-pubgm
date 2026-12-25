@@ -482,4 +482,34 @@ class VisionAndPlannerTest {
         assertTrue(NativeBotEngine.isTopLeftHudBox(OcrBox("人数 90", 0.99f, 85, 16, 135, 36), 1280, 576))
         assertFalse(NativeBotEngine.isTopLeftHudBox(OcrBox("剩余 21", 0.99f, 328, 108, 366, 124), 1280, 576))
     }
+
+    @Test
+    fun chatOrAssistantDetectionMatchesStrongAndComboSignals() {
+        fun box(label: String) = OcrBox(label, 0.95f, 100, 100, 220, 130)
+
+        assertTrue(NativeBotEngine.isChatOrAssistantScreen(listOf(box("吉事通"))))
+        assertTrue(NativeBotEngine.isChatOrAssistantScreen(listOf(box("按住说话"))))
+        assertTrue(NativeBotEngine.isChatOrAssistantScreen(listOf(box("清空对话"))))
+        assertTrue(NativeBotEngine.isChatOrAssistantScreen(listOf(box("智能助手"))))
+        assertTrue(NativeBotEngine.isChatOrAssistantScreen(listOf(box("吉莉"), box("发送"))))
+        assertTrue(NativeBotEngine.isChatOrAssistantScreen(listOf(box("机器人"), box("聊天"))))
+
+        assertFalse(NativeBotEngine.isChatOrAssistantScreen(listOf(box("开始游戏"), box("经典海岛"))))
+        assertFalse(NativeBotEngine.isChatOrAssistantScreen(listOf(box("继续"), box("返回大厅"))))
+        assertFalse(NativeBotEngine.isChatOrAssistantScreen(listOf(box("换一换"), box("立即前往"))))
+    }
+
+    @Test
+    fun progressiveEscapeRotatesStrategiesAndSkipsBackAfterExitPrompt() {
+        assertEquals(NativeBotEngine.EscapeAction.TOP_RIGHT_CLOSE_X, NativeBotEngine.selectEscapeAction(0, false))
+        assertEquals(NativeBotEngine.EscapeAction.SEND_BACK, NativeBotEngine.selectEscapeAction(1, false))
+        assertEquals(NativeBotEngine.EscapeAction.TOP_LEFT_BACK, NativeBotEngine.selectEscapeAction(2, false))
+        assertEquals(NativeBotEngine.EscapeAction.BOTTOM_CANCEL_OR_EDGE, NativeBotEngine.selectEscapeAction(3, false))
+        assertEquals(NativeBotEngine.EscapeAction.DOUBLE_BACK_OR_CORNER_X, NativeBotEngine.selectEscapeAction(4, false))
+        assertEquals(NativeBotEngine.EscapeAction.STANDARD_CLOSE_X, NativeBotEngine.selectEscapeAction(5, false))
+
+        // Once BACK triggered an exit-game modal, round 1 switches to TOP_LEFT_BACK instead of looping on BACK
+        assertEquals(NativeBotEngine.EscapeAction.TOP_LEFT_BACK, NativeBotEngine.selectEscapeAction(1, true))
+        assertEquals(NativeBotEngine.EscapeAction.TOP_LEFT_BACK, NativeBotEngine.selectEscapeAction(7, true))
+    }
 }
