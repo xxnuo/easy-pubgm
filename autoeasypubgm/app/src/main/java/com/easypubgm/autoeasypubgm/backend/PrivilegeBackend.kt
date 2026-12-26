@@ -35,6 +35,9 @@ data class BackendStartResult(
     val tier: String,
     val actualFlagsHex: String,
     val tierError: String,
+    val actualUniqueId: String,
+    val uinputReady: Boolean,
+    val uinputError: String,
     val token: String,
     val client: DaemonClient
 )
@@ -375,6 +378,9 @@ object PrivilegeHelper {
             tier = json.optString("tier", ""),
             actualFlagsHex = json.optString("actualFlagsHex", ""),
             tierError = json.optString("tierError", ""),
+            actualUniqueId = json.optString("actualUniqueId", ""),
+            uinputReady = json.optBoolean("uinputReady", false),
+            uinputError = json.optString("uinputError", ""),
             token = token,
             client = DaemonClient(port, token)
         )

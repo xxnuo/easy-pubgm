@@ -16,11 +16,11 @@
 ### 核心特性
 
 - **独立免 AutoJS6**：内置离线 RapidOCR (`PP-OCRv6`) 与纯 Kotlin CV/航线规划引擎，底层通过 JNI (`ae_native.c`) 与系统 Binder 反射执行，无需安装 AutoJS6、OpenCV 或任何外部 OCR 插件。
-- **双特权后端**：默认 `auto` 模式优先使用 Shizuku（UID 2000，免 Root），不可用时自动回退 Root（UID 0），也可在设置页手动切换。
+- **双特权后端与多模式安全触控**：默认 `auto` 模式优先使用 Shizuku（UID 2000，免 Root），不可用时自动回退 Root（UID 0），也可在设置页手动切换。触控支持「自动 / 内核 `/dev/uinput` 硬件虚拟触摸屏（Root 下绑定副屏 `uniqueId`，走完整内核 `evdev -> InputReader` 硬件管线）/ 系统官方无障碍手势（`AccessibilityService.dispatchGesture` + `setDisplayId`，免 Root 兼容）/ `IInputManager` 注入兜底」，并内置拟人微曲线、非等间隔抖动与平滑压力包络。
 - **后台虚拟副屏与交互预览**：创建 `HDMI-Display` 拟真外接屏（20:9 预设，默认超低占用 `1280×576 @ 224dpi / 8fps`，可选 `1600×720 @ 12fps`、`1920×864 @ 15fps`、`2400×1080 @ 30fps`、`3200×1440 @ 30fps`），主界面支持实时预览并可进入全屏横屏手操，手操时可选自动暂停托管防止抢触控。
 - **单应用音频隔离与异常自恢复**：优先通过系统单应用音量将和平精英音量设为 `0.0`（同时保持 `PLAY_AUDIO` / `TAKE_AUDIO_FOCUS` 为 `allow`，允许用户随时在系统音量面板手动调回），接口不可用时自动回退 `appops ignore`；停止、崩溃重启及开机（`BOOT_COMPLETED`）时自动恢复，设置页亦提供一键恢复按钮。
 - **长时间挂机与防卡死保障**：
-  - 支持 Root 后台低功耗限频（CPU 小核绑核 + `uclamp` / 优先级限制），停止时同步恢复；
+  - 可选 Root 后台低功耗限频（默认关闭；开启后通过 CPU 小核绑核 + `uclamp` / `/dev/cpuctl/ae_game` 降发热，停止时同步恢复）；
   - 支持 HyperOS / MIUI 后台白名单、0.8s 内核 `cgroup.freeze` 防冻结守护，以及副屏拉起后自动解除主屏游戏防误触（`gb_boosting=0`）；
   - 看门狗每 10 秒巡检：自动重置退出或滞留主屏的游戏实例、重启超 90 秒无心跳的托管线程、并在超 360 秒无对局进展或覆盖层卡死时自动强杀重拉游戏自愈。
 - **全流程自动化闭环（双模式）**：

@@ -3,4 +3,6 @@
     <string name="app_name">AutoEasyPubgm</string>
     <string name="notif_channel_name">虚拟副屏常驻服务</string>
     <string name="notif_channel_desc">保持后台虚拟屏与原生托管持续运行</string>
+    <string name="a11y_service_label">AutoEasyPubgm 无障碍触控</string>
+    <string name="a11y_service_desc">仅用于通过系统官方无障碍手势接口向虚拟副屏派发点击与滑动（不读取窗口内容）</string>
 </resources>

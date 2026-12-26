@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import com.easypubgm.autoeasypubgm.AppSettings
 import com.easypubgm.autoeasypubgm.BotMode
+import com.easypubgm.autoeasypubgm.TouchBackend
 import com.easypubgm.autoeasypubgm.backend.DaemonClient
+import com.easypubgm.autoeasypubgm.service.BotAccessibilityService
 import com.easypubgm.autoeasypubgm.engine.CalibrationStore.CalibData
 import com.easypubgm.autoeasypubgm.engine.CalibrationStore.EmoteTargetCalib
 import com.easypubgm.autoeasypubgm.engine.CalibrationStore.FullMapCalib
@@ -79,6 +81,8 @@ class NativeBotEngine(
     @Volatile private var sprintThread: Thread? = null
     @Volatile private var activeClient: DaemonClient? = null
     @Volatile private var activeSettingsProvider: (() -> AppSettings)? = null
+    @Volatile private var activeDisplayId: Int = -1
+    @Volatile private var activeUinputReady: Boolean = false
 
     @Volatile private var screenW: Int = 1920
     @Volatile private var screenH: Int = 864
@@ -106,10 +110,19 @@ class NativeBotEngine(
     private var hasActiveMatch: Boolean = false
     private var lastTipText: String = ""
 
-    fun start(client: DaemonClient, width: Int, height: Int, settingsProvider: () -> AppSettings) {
+    fun start(
+        client: DaemonClient,
+        width: Int,
+        height: Int,
+        displayId: Int = -1,
+        uinputReady: Boolean = false,
+        settingsProvider: () -> AppSettings
+    ) {
         stop()
         val mySeq = sessionSeq.incrementAndGet()
         activeClient = client
+        activeDisplayId = displayId
+        activeUinputReady = uinputReady
         activeSettingsProvider = settingsProvider
         screenW = max(1, width)
         screenH = max(1, height)
@@ -427,6 +440,15 @@ class NativeBotEngine(
     private fun randRange(lo: Double, hi: Double): Double =
         if (hi <= lo) lo else lo + Random.nextDouble() * (hi - lo)
 
+    private fun shouldUseAccessibilityTouch(): Boolean {
+        val mode = activeSettingsProvider?.invoke()?.touchBackend ?: TouchBackend.AUTO
+        return when (mode) {
+            TouchBackend.A11Y -> BotAccessibilityService.isConnected()
+            TouchBackend.AUTO -> !activeUinputReady && BotAccessibilityService.isConnected()
+            TouchBackend.UINPUT, TouchBackend.INJECT -> false
+        }
+    }
+
     private fun clickPoint(x: Double, y: Double, maxOffset: Int = 6, clickTime: Int = 65): Boolean {
         waitIfPaused()
         if (shouldStop()) return false
@@ -434,6 +456,12 @@ class NativeBotEngine(
         val cx = clampInt((x + randRange(-maxOffset.toDouble(), maxOffset.toDouble())).roundToInt(), 2, max(2, screenW - 2))
         val cy = clampInt((y + randRange(-maxOffset.toDouble(), maxOffset.toDouble())).roundToInt(), 2, max(2, screenH - 2))
         return try {
+            if (shouldUseAccessibilityTouch()) {
+                val a11y = BotAccessibilityService.instance
+                if (a11y != null && a11y.dispatchTap(activeDisplayId, cx.toFloat(), cy.toFloat(), clickTime, screenW, screenH)) {
+                    return true
+                }
+            }
             client.tap(cx.toFloat(), cy.toFloat(), clickTime)
             true
         } catch (t: Throwable) {
@@ -464,6 +492,12 @@ class NativeBotEngine(
         if (shouldStop()) return false
         val client = activeClient ?: return false
         return try {
+            if (shouldUseAccessibilityTouch()) {
+                val a11y = BotAccessibilityService.instance
+                if (a11y != null && a11y.dispatchPath(activeDisplayId, durMs, points, screenW, screenH)) {
+                    return true
+                }
+            }
             client.path(durMs, points)
             true
         } catch (t: Throwable) {
@@ -813,7 +847,14 @@ class NativeBotEngine(
                 )
                 try {
                     val client = activeClient ?: break
-                    client.path(SPRINT_CYCLE_MS, pts)
+                    val usedA11y = if (shouldUseAccessibilityTouch()) {
+                        BotAccessibilityService.instance?.dispatchPath(activeDisplayId, SPRINT_CYCLE_MS, pts, screenW, screenH) == true
+                    } else {
+                        false
+                    }
+                    if (!usedA11y) {
+                        client.path(SPRINT_CYCLE_MS, pts)
+                    }
                 } catch (_: Throwable) {
                     if (!sprintActive.get() || shouldStop()) break
                     try {

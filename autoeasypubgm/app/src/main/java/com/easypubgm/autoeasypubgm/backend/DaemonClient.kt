@@ -160,6 +160,9 @@ class DaemonClient(
     fun setCpuThrottled(pkg: String, enable: Boolean): DaemonResp =
         sendText("THROTTLE $pkg ${if (enable) 1 else 0}")
 
+    fun setTouchMode(useUinput: Boolean): DaemonResp =
+        sendText("SET_TOUCH_MODE ${if (useUinput) "uinput" else "inject"}")
+
     fun sendKey(keyCode: Int): DaemonResp = sendText("KEY $keyCode", useTouchChannel = true)
 
     fun sendTouch(maskedAction: Int, actionIndex: Int, ids: IntArray, xs: FloatArray, ys: FloatArray) {

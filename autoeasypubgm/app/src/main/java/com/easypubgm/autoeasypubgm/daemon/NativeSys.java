@@ -12,6 +12,7 @@ public final class NativeSys {
     public static final int IOPRIO_WHO_PROCESS = 1;
     public static final int IOPRIO_CLASS_BE = 2;
     public static final int PRIO_ERR = Integer.MIN_VALUE;
+    public static final int LINUX_KEY_BACK = 158;
 
     private static volatile boolean attempted = false;
     private static volatile boolean loaded = false;
@@ -30,6 +31,24 @@ public final class NativeSys {
     public static native int nativeGetPriority(int tid);
 
     public static native int nativeSetIoPriority(int which, int who, int ioprioClass, int ioprioData);
+
+    public static native int nativeUinputOpen(String name, String phys, int width, int height);
+
+    public static native int nativeUinputSyncFrame(
+            int fd,
+            int[] slots,
+            int[] trackingIds,
+            int[] xs,
+            int[] ys,
+            int[] majors,
+            int[] pressures,
+            int count,
+            int btnTouch
+    );
+
+    public static native int nativeUinputSendKey(int fd, int linuxKeyCode, int value);
+
+    public static native void nativeUinputClose(int fd);
 
     public static boolean isLoaded() {
         return loaded;

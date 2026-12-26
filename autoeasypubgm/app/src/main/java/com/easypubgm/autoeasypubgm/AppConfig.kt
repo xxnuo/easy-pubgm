@@ -23,6 +23,18 @@ enum class PrivilegeMode(val value: String, val label: String) {
     }
 }
 
+enum class TouchBackend(val value: String, val label: String, val shortLabel: String) {
+    AUTO("auto", "自动（Root 优先 uinput，否则无障碍，最后回退注入）", "自动触控"),
+    UINPUT("uinput", "内核 uinput 硬件虚拟屏（仅 Root，推荐）", "uinput"),
+    A11Y("a11y", "系统无障碍手势（免 Root，需开无障碍）", "无障碍"),
+    INJECT("inject", "IInputManager 注入（兜底兼容）", "传统注入");
+
+    companion object {
+        fun fromValue(v: String?): TouchBackend =
+            entries.firstOrNull { it.value == v } ?: AUTO
+    }
+}
+
 data class ResolutionPreset(
     val id: String,
     val label: String,
@@ -68,8 +80,9 @@ data class AppSettings(
     val autoPauseOnManualTouch: Boolean,
     val spawnEmoteEnabled: Boolean = true,
     val autoLobbySetupEnabled: Boolean = true,
-    val throttleGameCpu: Boolean = true,
-    val botMode: BotMode = BotMode.DROP_SCORE
+    val throttleGameCpu: Boolean = false,
+    val botMode: BotMode = BotMode.DROP_SCORE,
+    val touchBackend: TouchBackend = TouchBackend.AUTO
 )
 
 class AppConfig(context: Context) {
@@ -88,8 +101,9 @@ class AppConfig(context: Context) {
             autoPauseOnManualTouch = prefs.getBoolean(KEY_AUTO_PAUSE_TOUCH, true),
             spawnEmoteEnabled = prefs.getBoolean(KEY_SPAWN_EMOTE_ENABLED, true),
             autoLobbySetupEnabled = prefs.getBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, true),
-            throttleGameCpu = prefs.getBoolean(KEY_THROTTLE_GAME_CPU, true),
-            botMode = BotMode.fromValue(prefs.getString(KEY_BOT_MODE, BotMode.DROP_SCORE.value))
+            throttleGameCpu = prefs.getBoolean(KEY_THROTTLE_GAME_CPU, false),
+            botMode = BotMode.fromValue(prefs.getString(KEY_BOT_MODE, BotMode.DROP_SCORE.value)),
+            touchBackend = TouchBackend.fromValue(prefs.getString(KEY_TOUCH_BACKEND, TouchBackend.AUTO.value))
         )
     }
 
@@ -105,6 +119,7 @@ class AppConfig(context: Context) {
             .putBoolean(KEY_AUTO_LOBBY_SETUP_ENABLED, settings.autoLobbySetupEnabled)
             .putBoolean(KEY_THROTTLE_GAME_CPU, settings.throttleGameCpu)
             .putString(KEY_BOT_MODE, settings.botMode.value)
+            .putString(KEY_TOUCH_BACKEND, settings.touchBackend.value)
             .apply()
     }
 
@@ -127,6 +142,7 @@ class AppConfig(context: Context) {
         private const val KEY_AUTO_LOBBY_SETUP_ENABLED = "auto_lobby_setup_enabled"
         private const val KEY_THROTTLE_GAME_CPU = "throttle_game_cpu"
         private const val KEY_BOT_MODE = "bot_mode"
+        private const val KEY_TOUCH_BACKEND = "touch_backend_v2"
         private const val KEY_AUDIO_MUTED_DIRTY = "audio_muted_dirty"
 
         const val PUBGM_PKG = "com.tencent.tmgp.pubgmhd"

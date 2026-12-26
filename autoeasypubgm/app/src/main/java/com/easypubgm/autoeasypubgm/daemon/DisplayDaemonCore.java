@@ -100,6 +100,27 @@ public class DisplayDaemonCore {
     private Method mInjectInputEvent;
     private Method mMotionSetDisplayId;
     private Method mKeySetDisplayId;
+    private Method mAddUniqueIdAssoc;
+    private Method mRemoveUniqueIdAssoc;
+
+    // Kernel /dev/uinput virtual touchscreen state (Root only)
+    private static final String UINPUT_DEV_NAME = "fts_ext_ts";
+    private static final String UINPUT_PHYS_PORT = "usb-xhci-hcd.0.auto-1/input0";
+    private volatile String actualUniqueId = "";
+    private volatile int uinputFd = -1;
+    private volatile boolean uinputReady = false;
+    private volatile boolean uinputAssocRegistered = false;
+    private volatile boolean preferUinput = true;
+    private volatile String uinputError = "";
+    private final int[] uinputSlotPointerId = new int[]{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    private final int[] uinputSlotTrackingId = new int[]{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    private int uinputNextTrackingId = 1;
+    private final int[] uinputTmpSlots = new int[10];
+    private final int[] uinputTmpTids = new int[10];
+    private final int[] uinputTmpXs = new int[10];
+    private final int[] uinputTmpYs = new int[10];
+    private final int[] uinputTmpMajors = new int[10];
+    private final int[] uinputTmpPressures = new int[10];
 
     private HandlerThread readerThread;
     private ImageReader imageReader;
@@ -229,6 +250,10 @@ public class DisplayDaemonCore {
                 + ",\"dpi\":" + dpi
                 + ",\"fps\":" + fps
                 + ",\"uniqueId\":\"" + escapeJson(uniqueId) + "\""
+                + ",\"actualUniqueId\":\"" + escapeJson(actualUniqueId) + "\""
+                + ",\"uinputReady\":" + uinputReady
+                + ",\"touchMode\":\"" + (useUinput() ? "uinput" : "inject") + "\""
+                + ",\"uinputError\":\"" + escapeJson(uinputError) + "\""
                 + ",\"frameSeq\":" + frameSeq.get()
                 + ",\"running\":" + running.get()
                 + "}";
@@ -280,6 +305,7 @@ public class DisplayDaemonCore {
                 + (NativeSys.getLoadError().isEmpty() ? "" : " err=" + NativeSys.getLoadError()));
         Context vdCtx = resolvePrivilegedContext();
         setupVirtualDisplay(vdCtx);
+        setupUinputTouch();
 
         ServerSocket ss = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         this.serverSocket = ss;
@@ -337,6 +363,25 @@ public class DisplayDaemonCore {
             mKeySetDisplayId = KeyEvent.class.getMethod("setDisplayId", int.class);
         } catch (NoSuchMethodException e) {
             mKeySetDisplayId = null;
+        }
+        mAddUniqueIdAssoc = null;
+        mRemoveUniqueIdAssoc = null;
+        Class<?> imCls = iInputManager.getClass();
+        String[][] assocPairs = new String[][]{
+                {"addUniqueIdAssociationByPort", "removeUniqueIdAssociationByPort"},
+                {"addUniqueIdAssociation", "removeUniqueIdAssociation"}
+        };
+        for (String[] pair : assocPairs) {
+            try {
+                Method addM = imCls.getMethod(pair[0], String.class, String.class);
+                Method remM = null;
+                try {
+                    remM = imCls.getMethod(pair[1], String.class);
+                } catch (NoSuchMethodException ignored) {}
+                mAddUniqueIdAssoc = addM;
+                mRemoveUniqueIdAssoc = remM;
+                break;
+            } catch (NoSuchMethodException ignored) {}
         }
     }
 
@@ -509,8 +554,10 @@ public class DisplayDaemonCore {
                     actualFlags = tierFlags[i];
                     flagTier = tierNames[i];
                     tierError = errLog.toString();
+                    actualUniqueId = resolveActualDisplayUniqueId(vd);
                     logErr("Created VirtualDisplay id=" + displayId + " uid=" + myUid
                             + " tier=" + flagTier + " flags=0x" + Integer.toHexString(actualFlags)
+                            + " actualUniqueId=" + actualUniqueId
                             + (tierError.isEmpty() ? "" : " fallbackFrom=[" + tierError + "]"));
                     return;
                 }
@@ -691,11 +738,246 @@ public class DisplayDaemonCore {
         return v > hi ? hi : v;
     }
 
+    private String resolveActualDisplayUniqueId(VirtualDisplay vd) {
+        if (vd == null || vd.getDisplay() == null) return "";
+        try {
+            Method m = vd.getDisplay().getClass().getMethod("getUniqueId");
+            Object v = m.invoke(vd.getDisplay());
+            if (v instanceof String && !((String) v).isEmpty()) {
+                return (String) v;
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private void setupUinputTouch() {
+        uinputReady = false;
+        uinputError = "";
+        uinputFd = -1;
+        uinputAssocRegistered = false;
+        if (myUid != 0) {
+            uinputError = "non_root_uid_" + myUid;
+            return;
+        }
+        if (!NativeSys.isLoaded()) {
+            uinputError = "native_not_loaded";
+            return;
+        }
+        if (actualUniqueId == null || actualUniqueId.isEmpty()) {
+            uinputError = "missing_display_unique_id";
+            return;
+        }
+        if (mAddUniqueIdAssoc == null) {
+            uinputError = "missing_assoc_api";
+            return;
+        }
+        try {
+            // Clear any stale association for this port before re-registering
+            if (mRemoveUniqueIdAssoc != null) {
+                try {
+                    mRemoveUniqueIdAssoc.invoke(iInputManager, UINPUT_PHYS_PORT);
+                } catch (Throwable ignored) {}
+            }
+            mAddUniqueIdAssoc.invoke(iInputManager, UINPUT_PHYS_PORT, actualUniqueId);
+            uinputAssocRegistered = true;
+
+            int fd = NativeSys.nativeUinputOpen(UINPUT_DEV_NAME, UINPUT_PHYS_PORT, width, height);
+            if (fd < 0) {
+                uinputError = "uinput_open_err_" + (-fd);
+                cleanupUinputTouch();
+                logErr("setupUinputTouch failed: " + uinputError);
+                return;
+            }
+            uinputFd = fd;
+            // Give EventHub/InputReader a moment to open /dev/input/eventX and bind to Viewport VIRTUAL
+            try { Thread.sleep(220); } catch (InterruptedException ignored) {}
+            uinputReady = true;
+            logErr("uinput ready fd=" + fd + " dev=" + UINPUT_DEV_NAME
+                    + " phys=" + UINPUT_PHYS_PORT + " -> " + actualUniqueId
+                    + " (" + width + "x" + height + ")");
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            uinputError = cause.getClass().getSimpleName() + ":" + cause.getMessage();
+            cleanupUinputTouch();
+            logErr("setupUinputTouch exception: " + uinputError);
+        }
+    }
+
+    private void cleanupUinputTouch() {
+        int fd = uinputFd;
+        uinputReady = false;
+        uinputFd = -1;
+        synchronized (injectLock) {
+            if (fd >= 0) {
+                uinputReleaseAllSlotsLocked(fd);
+                try { NativeSys.nativeUinputClose(fd); } catch (Throwable ignored) {}
+            }
+            for (int i = 0; i < uinputSlotPointerId.length; i++) {
+                uinputSlotPointerId[i] = -1;
+                uinputSlotTrackingId[i] = -1;
+            }
+        }
+        if (uinputAssocRegistered && mRemoveUniqueIdAssoc != null && iInputManager != null) {
+            uinputAssocRegistered = false;
+            try {
+                mRemoveUniqueIdAssoc.invoke(iInputManager, UINPUT_PHYS_PORT);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean useUinput() {
+        return preferUinput && uinputReady && uinputFd >= 0;
+    }
+
+    private int nextTrackingIdLocked() {
+        int id = uinputNextTrackingId++;
+        if (uinputNextTrackingId > 60000) uinputNextTrackingId = 1;
+        return id;
+    }
+
+    private int countActiveUinputSlotsLocked() {
+        int c = 0;
+        for (int tid : uinputSlotTrackingId) {
+            if (tid >= 0) c++;
+        }
+        return c;
+    }
+
+    private void uinputReleaseAllSlotsLocked(int fd) {
+        if (fd < 0) return;
+        int n = 0;
+        for (int s = 0; s < uinputSlotTrackingId.length; s++) {
+            if (uinputSlotTrackingId[s] >= 0) {
+                uinputTmpSlots[n] = s;
+                uinputTmpTids[n] = -1;
+                uinputTmpXs[n] = 0;
+                uinputTmpYs[n] = 0;
+                uinputTmpMajors[n] = 0;
+                uinputTmpPressures[n] = 0;
+                n++;
+                uinputSlotTrackingId[s] = -1;
+                uinputSlotPointerId[s] = -1;
+            }
+        }
+        if (n > 0) {
+            NativeSys.nativeUinputSyncFrame(
+                    fd, uinputTmpSlots, uinputTmpTids, uinputTmpXs, uinputTmpYs,
+                    uinputTmpMajors, uinputTmpPressures, n, 0
+            );
+        }
+    }
+
+    private boolean uinputEmitSingleLocked(int slot, int trackingId, float x, float y, float pressure, float major, int btnTouch) {
+        int fd = uinputFd;
+        if (fd < 0) return false;
+        uinputTmpSlots[0] = slot;
+        uinputTmpTids[0] = trackingId;
+        uinputTmpXs[0] = Math.round(clampCoord(x, width));
+        uinputTmpYs[0] = Math.round(clampCoord(y, height));
+        uinputTmpMajors[0] = Math.max(1, Math.min(255, Math.round(major)));
+        uinputTmpPressures[0] = Math.max(0, Math.min(255, Math.round(pressure * 255f)));
+        int rc = NativeSys.nativeUinputSyncFrame(
+                fd, uinputTmpSlots, uinputTmpTids, uinputTmpXs, uinputTmpYs,
+                uinputTmpMajors, uinputTmpPressures, 1, btnTouch
+        );
+        return rc == 0;
+    }
+
+    private void uinputMotionDirectLocked(int maskedAction, int actionIndex, int[] ids, float[] xs, float[] ys) {
+        int fd = uinputFd;
+        if (fd < 0) return;
+        int count = Math.min(ids.length, 10);
+        if (count <= 0) return;
+
+        if (maskedAction == MotionEvent.ACTION_UP || maskedAction == MotionEvent.ACTION_CANCEL) {
+            uinputReleaseAllSlotsLocked(fd);
+            return;
+        }
+
+        if (maskedAction == MotionEvent.ACTION_DOWN) {
+            uinputReleaseAllSlotsLocked(fd);
+        }
+
+        int leavingPointerId = (maskedAction == MotionEvent.ACTION_POINTER_UP && actionIndex >= 0 && actionIndex < count)
+                ? ids[actionIndex] : -1;
+
+        int hadActive = countActiveUinputSlotsLocked();
+        int n = 0;
+
+        // Release any active slot no longer present in ids (or explicitly leaving)
+        for (int s = 0; s < uinputSlotPointerId.length && n < 10; s++) {
+            int pid = uinputSlotPointerId[s];
+            if (pid < 0) continue;
+            boolean keep = (pid != leavingPointerId);
+            if (keep) {
+                boolean found = false;
+                for (int i = 0; i < count; i++) {
+                    if (ids[i] == pid) { found = true; break; }
+                }
+                keep = found;
+            }
+            if (!keep) {
+                uinputTmpSlots[n] = s;
+                uinputTmpTids[n] = -1;
+                uinputTmpXs[n] = 0;
+                uinputTmpYs[n] = 0;
+                uinputTmpMajors[n] = 0;
+                uinputTmpPressures[n] = 0;
+                n++;
+                uinputSlotPointerId[s] = -1;
+                uinputSlotTrackingId[s] = -1;
+            }
+        }
+
+        // Update / allocate slots for active pointers
+        for (int i = 0; i < count && n < 10; i++) {
+            int pid = ids[i];
+            if (pid == leavingPointerId) continue;
+            int slot = -1;
+            for (int s = 0; s < uinputSlotPointerId.length; s++) {
+                if (uinputSlotPointerId[s] == pid) { slot = s; break; }
+            }
+            if (slot < 0) {
+                for (int s = 0; s < uinputSlotPointerId.length; s++) {
+                    if (uinputSlotPointerId[s] < 0) { slot = s; break; }
+                }
+            }
+            if (slot < 0) continue;
+            if (uinputSlotTrackingId[slot] < 0) {
+                uinputSlotPointerId[slot] = pid;
+                uinputSlotTrackingId[slot] = nextTrackingIdLocked();
+            }
+            uinputTmpSlots[n] = slot;
+            uinputTmpTids[n] = uinputSlotTrackingId[slot];
+            uinputTmpXs[n] = Math.round(clampCoord(xs[i], width));
+            uinputTmpYs[n] = Math.round(clampCoord(ys[i], height));
+            uinputTmpMajors[n] = 14 + rng.nextInt(5);
+            uinputTmpPressures[n] = 140 + rng.nextInt(30);
+            n++;
+        }
+
+        int nowActive = countActiveUinputSlotsLocked();
+        int btnTouch = -1;
+        if (hadActive == 0 && nowActive > 0) btnTouch = 1;
+        else if (hadActive > 0 && nowActive == 0) btnTouch = 0;
+
+        if (n > 0 || btnTouch >= 0) {
+            NativeSys.nativeUinputSyncFrame(
+                    fd, uinputTmpSlots, uinputTmpTids, uinputTmpXs, uinputTmpYs,
+                    uinputTmpMajors, uinputTmpPressures, n, btnTouch
+            );
+        }
+    }
+
     private void injectMotionDirect(int maskedAction, int actionIndex, int[] ids, float[] xs, float[] ys) throws Exception {
         int count = ids.length;
         if (count <= 0) return;
 
         synchronized (injectLock) {
+            if (useUinput()) {
+                uinputMotionDirectLocked(maskedAction, actionIndex, ids, xs, ys);
+                return;
+            }
             long now = SystemClock.uptimeMillis();
             if (maskedAction == MotionEvent.ACTION_DOWN || manualDownTime == 0L) {
                 manualDownTime = now;
@@ -717,7 +999,7 @@ public class DisplayDaemonCore {
                 pc.x = clampCoord(xs[i], width);
                 pc.y = clampCoord(ys[i], height);
                 pc.pressure = (maskedAction == MotionEvent.ACTION_UP || maskedAction == MotionEvent.ACTION_CANCEL)
-                        ? 0f : (0.55f + rng.nextFloat() * 0.2f);
+                        ? 0f : (0.55f + rng.nextFloat() * 0.12f);
                 pc.size = 0.1f;
                 pc.touchMajor = 12f;
                 pc.touchMinor = 10f;
@@ -754,6 +1036,16 @@ public class DisplayDaemonCore {
     }
 
     private void injectKey(int keyCode) throws Exception {
+        if (keyCode == KeyEvent.KEYCODE_BACK && useUinput()) {
+            synchronized (injectLock) {
+                int fd = uinputFd;
+                if (fd >= 0 && NativeSys.nativeUinputSendKey(fd, NativeSys.LINUX_KEY_BACK, 1) == 0) {
+                    Thread.sleep(32 + rng.nextInt(16));
+                    NativeSys.nativeUinputSendKey(fd, NativeSys.LINUX_KEY_BACK, 0);
+                    return;
+                }
+            }
+        }
         long now = SystemClock.uptimeMillis();
         KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
         KeyEvent up = new KeyEvent(now, now + 35, KeyEvent.ACTION_UP, keyCode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
@@ -766,7 +1058,7 @@ public class DisplayDaemonCore {
         mInjectInputEvent.invoke(iInputManager, up, INJECT_ASYNC);
     }
 
-    private void injectSinglePointEvent(int action, long downTime, long eventTime, float x, float y) throws Exception {
+    private void injectSinglePointEvent(int action, long downTime, long eventTime, float x, float y, float pressure, float major) throws Exception {
         MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
         MotionEvent.PointerProperties pp = new MotionEvent.PointerProperties();
         pp.id = 0;
@@ -777,10 +1069,10 @@ public class DisplayDaemonCore {
         MotionEvent.PointerCoords pc = new MotionEvent.PointerCoords();
         pc.x = clampCoord(x, width);
         pc.y = clampCoord(y, height);
-        pc.pressure = (action == MotionEvent.ACTION_UP) ? 0f : (0.50f + rng.nextFloat() * 0.25f);
-        pc.size = 0.08f + rng.nextFloat() * 0.08f;
-        pc.touchMajor = 10f + rng.nextFloat() * 8f;
-        pc.touchMinor = 9f + rng.nextFloat() * 6f;
+        pc.pressure = (action == MotionEvent.ACTION_UP) ? 0f : pressure;
+        pc.size = Math.max(0.05f, Math.min(0.20f, major / 120f));
+        pc.touchMajor = major;
+        pc.touchMinor = major * 0.86f;
         coords[0] = pc;
 
         MotionEvent ev = MotionEvent.obtain(
@@ -798,11 +1090,41 @@ public class DisplayDaemonCore {
     private void injectTap(float x, float y, int durMs) throws Exception {
         if (durMs < 10) durMs = 10;
         if (durMs > 30000) durMs = 30000;
+        float baseP = 0.50f + rng.nextFloat() * 0.14f;
+        float baseMajor = 11f + rng.nextFloat() * 4f;
+        float driftX = (rng.nextFloat() - 0.5f) * 2.2f;
+        float driftY = (rng.nextFloat() - 0.5f) * 2.2f;
         synchronized (injectLock) {
+            if (useUinput()) {
+                int tid = nextTrackingIdLocked();
+                if (uinputEmitSingleLocked(0, tid, x, y, baseP * 0.78f, baseMajor * 0.88f, 1)) {
+                    if (durMs >= 45) {
+                        int mid = durMs / 2 + rng.nextInt(Math.max(1, durMs / 5));
+                        if (mid >= durMs - 8) mid = durMs / 2;
+                        Thread.sleep(mid);
+                        uinputEmitSingleLocked(0, tid, x + driftX, y + driftY, baseP, baseMajor, -1);
+                        int rem = durMs - mid;
+                        if (rem > 0) Thread.sleep(rem);
+                    } else {
+                        Thread.sleep(durMs);
+                    }
+                    uinputEmitSingleLocked(0, -1, x + driftX, y + driftY, 0f, 0f, 0);
+                    return;
+                }
+            }
             long down = SystemClock.uptimeMillis();
-            injectSinglePointEvent(MotionEvent.ACTION_DOWN, down, down, x, y);
-            Thread.sleep(durMs);
-            injectSinglePointEvent(MotionEvent.ACTION_UP, down, SystemClock.uptimeMillis(), x, y);
+            injectSinglePointEvent(MotionEvent.ACTION_DOWN, down, down, x, y, baseP * 0.8f, baseMajor * 0.9f);
+            if (durMs >= 45) {
+                int mid = durMs / 2;
+                Thread.sleep(mid);
+                injectSinglePointEvent(MotionEvent.ACTION_MOVE, down, SystemClock.uptimeMillis(),
+                        x + driftX, y + driftY, baseP, baseMajor);
+                Thread.sleep(durMs - mid);
+            } else {
+                Thread.sleep(durMs);
+            }
+            injectSinglePointEvent(MotionEvent.ACTION_UP, down, SystemClock.uptimeMillis(),
+                    x + driftX, y + driftY, 0f, baseMajor * 0.85f);
         }
     }
 
@@ -817,36 +1139,82 @@ public class DisplayDaemonCore {
         if (durMs > 30000) durMs = 30000;
 
         int segs = n - 1;
-        long totalStart = SystemClock.uptimeMillis();
+        float curP = 0.46f + rng.nextFloat() * 0.10f;
+        float peakP = 0.62f + rng.nextFloat() * 0.12f;
+        float curMajor = 11f + rng.nextFloat() * 3f;
+
         synchronized (injectLock) {
-            injectSinglePointEvent(MotionEvent.ACTION_DOWN, totalStart, totalStart, xs[0], ys[0]);
+            boolean viaUinput = useUinput();
+            int tid = viaUinput ? nextTrackingIdLocked() : -1;
+            long totalStart = SystemClock.uptimeMillis();
+            if (viaUinput) {
+                if (!uinputEmitSingleLocked(0, tid, xs[0], ys[0], curP, curMajor, 1)) {
+                    viaUinput = false;
+                }
+            }
+            if (!viaUinput) {
+                injectSinglePointEvent(MotionEvent.ACTION_DOWN, totalStart, totalStart, xs[0], ys[0], curP, curMajor);
+            }
+
             for (int seg = 0; seg < segs && !stopping.get(); seg++) {
                 float sx = xs[seg], sy = ys[seg];
                 float ex = xs[seg + 1], ey = ys[seg + 1];
+                float dx = ex - sx;
+                float dy = ey - sy;
+                float dist = (float) Math.hypot(dx, dy);
+
+                // Subtle lateral quadratic Bezier bow for natural finger arc (keeps start/end exact)
+                float bow = (dist > 24f) ? Math.min(5.5f, dist * 0.035f) * (rng.nextBoolean() ? 1f : -1f) : 0f;
+                float nx = dist > 1e-3f ? (-dy / dist) : 0f;
+                float ny = dist > 1e-3f ? (dx / dist) : 0f;
+                float cx = (sx + ex) * 0.5f + nx * bow;
+                float cy = (sy + ey) * 0.5f + ny * bow;
+
                 int segDur = Math.max(SWIPE_FRAME_MS, durMs / segs);
                 int steps = Math.max(2, (segDur + SWIPE_FRAME_MS / 2) / SWIPE_FRAME_MS);
                 long segStart = SystemClock.uptimeMillis();
+
                 for (int i = 1; i <= steps && !stopping.get(); i++) {
-                    long target = segStart + ((long) segDur * i) / steps;
+                    // Slight timing jitter (+/- 2ms) so intervals aren't locked to exact 14ms
+                    int jitter = (i < steps) ? (rng.nextInt(5) - 2) : 0;
+                    long target = segStart + ((long) segDur * i) / steps + jitter;
                     long wait = target - SystemClock.uptimeMillis();
                     if (wait > 0) Thread.sleep(wait);
-                    float f = (float) i / (float) steps;
-                    injectSinglePointEvent(
-                            MotionEvent.ACTION_MOVE,
-                            totalStart,
-                            SystemClock.uptimeMillis(),
-                            sx + (ex - sx) * f,
-                            sy + (ey - sy) * f
-                    );
+
+                    float u = (float) i / (float) steps;
+                    // Mild ease-in-out for single-segment swipes; linear blend for multi-segment joystick holds
+                    float t = (segs == 1) ? (0.35f * u + 0.65f * (u * u * (3f - 2f * u))) : u;
+                    float omt = 1f - t;
+                    float px = omt * omt * sx + 2f * omt * t * cx + t * t * ex;
+                    float py = omt * omt * sy + 2f * omt * t * cy + t * t * ey;
+                    if (i < steps) {
+                        px += (rng.nextFloat() - 0.5f) * 0.9f;
+                        py += (rng.nextFloat() - 0.5f) * 0.9f;
+                    }
+
+                    // Continuous smooth pressure & contact size envelope
+                    float progress = ((float) seg + u) / (float) segs;
+                    float targetP = (progress < 0.15f)
+                            ? (curP + (peakP - curP) * (progress / 0.15f))
+                            : (progress > 0.85f ? peakP * (1f - (progress - 0.85f) * 1.1f) : peakP);
+                    curP = curP * 0.72f + targetP * 0.28f + (rng.nextFloat() - 0.5f) * 0.015f;
+                    if (curP < 0.35f) curP = 0.35f;
+                    if (curP > 0.82f) curP = 0.82f;
+                    curMajor = curMajor * 0.80f + (10f + curP * 9f) * 0.20f;
+
+                    if (viaUinput) {
+                        uinputEmitSingleLocked(0, tid, px, py, curP, curMajor, -1);
+                    } else {
+                        injectSinglePointEvent(MotionEvent.ACTION_MOVE, totalStart, SystemClock.uptimeMillis(), px, py, curP, curMajor);
+                    }
                 }
             }
-            injectSinglePointEvent(
-                    MotionEvent.ACTION_UP,
-                    totalStart,
-                    SystemClock.uptimeMillis(),
-                    xs[n - 1],
-                    ys[n - 1]
-            );
+
+            if (viaUinput) {
+                uinputEmitSingleLocked(0, -1, xs[n - 1], ys[n - 1], 0f, 0f, 0);
+            } else {
+                injectSinglePointEvent(MotionEvent.ACTION_UP, totalStart, SystemClock.uptimeMillis(), xs[n - 1], ys[n - 1], 0f, curMajor * 0.85f);
+            }
         }
     }
 
@@ -2017,6 +2385,22 @@ public class DisplayDaemonCore {
                 return true;
             }
 
+            case "SET_TOUCH_MODE": {
+                if (p.length < 2) {
+                    writeTextResp(dos, STATUS_ERR, "USAGE: SET_TOUCH_MODE uinput|inject");
+                    return true;
+                }
+                String m = p[1].toLowerCase(java.util.Locale.US);
+                if ("inject".equals(m)) {
+                    preferUinput = false;
+                } else {
+                    preferUinput = true;
+                }
+                writeTextResp(dos, STATUS_OK, "touchMode=" + (useUinput() ? "uinput" : "inject")
+                        + " uinputReady=" + uinputReady);
+                return true;
+            }
+
             case "KEY": {
                 if (p.length < 2) {
                     writeTextResp(dos, STATUS_ERR, "USAGE: KEY keyCode");
@@ -2415,6 +2799,7 @@ public class DisplayDaemonCore {
         restoreAllMutedQuietly();
         restoreAllThrottledQuietly();
         restoreAllWhitelistedQuietly();
+        cleanupUinputTouch();
 
         synchronized (pendingLock) {
             if (pendingImage != null) {

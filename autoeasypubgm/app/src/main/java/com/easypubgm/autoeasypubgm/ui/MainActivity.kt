@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.RadioGroup
@@ -23,8 +24,10 @@ import com.easypubgm.autoeasypubgm.BotMode
 import com.easypubgm.autoeasypubgm.PrivilegeMode
 import com.easypubgm.autoeasypubgm.R
 import com.easypubgm.autoeasypubgm.ResolutionPreset
+import com.easypubgm.autoeasypubgm.TouchBackend
 import com.easypubgm.autoeasypubgm.backend.PrivilegeHelper
 import com.easypubgm.autoeasypubgm.databinding.ActivityMainBinding
+import com.easypubgm.autoeasypubgm.service.BotAccessibilityService
 import com.easypubgm.autoeasypubgm.service.SessionUiState
 import com.easypubgm.autoeasypubgm.service.VirtualDisplayService
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -314,6 +317,7 @@ class MainActivity : AppCompatActivity() {
             c.botMode.shortLabel,
             "${c.resolution.width}×${c.resolution.height} ${c.fps.toInt()}fps"
         )
+        parts.add(c.touchBackend.shortLabel)
         parts.add(if (c.muteGameAudio) "独立音量静音" else "保留游戏声音")
         parts.add(if (c.throttleGameCpu) "低功耗限频" else "不限频")
         binding.tvProfileSummary.text = parts.joinToString(" · ")
@@ -357,6 +361,28 @@ class MainActivity : AppCompatActivity() {
         btnShizuku.setOnClickListener {
             val req = PrivilegeHelper.requestShizukuPermission()
             if (!req) Toast.makeText(this, "Shizuku 服务未运行", Toast.LENGTH_SHORT).show()
+        }
+
+        val rgTouch = view.findViewById<RadioGroup>(R.id.rgTouchBackend)
+        when (current.touchBackend) {
+            TouchBackend.AUTO -> rgTouch.check(R.id.rbTouchAuto)
+            TouchBackend.UINPUT -> rgTouch.check(R.id.rbTouchUinput)
+            TouchBackend.A11Y -> rgTouch.check(R.id.rbTouchA11y)
+            TouchBackend.INJECT -> rgTouch.check(R.id.rbTouchInject)
+        }
+        val tvA11y = view.findViewById<TextView>(R.id.tvA11yState)
+        val btnOpenA11y = view.findViewById<View>(R.id.btnOpenA11y)
+        tvA11y.text = if (BotAccessibilityService.isConnected()) {
+            "无障碍触控服务已连接"
+        } else {
+            "无障碍触控未开启（选无障碍或 Shizuku 时开启）"
+        }
+        btnOpenA11y.setOnClickListener {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }.onFailure {
+                Toast.makeText(this, "无法打开无障碍设置页", Toast.LENGTH_SHORT).show()
+            }
         }
 
         val rgRes = view.findViewById<RadioGroup>(R.id.rgResolution)
@@ -416,6 +442,12 @@ class MainActivity : AppCompatActivity() {
                     R.id.rbPrivRoot -> PrivilegeMode.ROOT
                     else -> PrivilegeMode.AUTO
                 }
+                val chosenTouch = when (rgTouch.checkedRadioButtonId) {
+                    R.id.rbTouchUinput -> TouchBackend.UINPUT
+                    R.id.rbTouchA11y -> TouchBackend.A11Y
+                    R.id.rbTouchInject -> TouchBackend.INJECT
+                    else -> TouchBackend.AUTO
+                }
                 val resId = when (rgRes.checkedRadioButtonId) {
                     R.id.rbRes1280 -> ResolutionPreset.ID_ULTRA_POWER_SAVE
                     R.id.rbRes1600 -> "1600x720"
@@ -428,6 +460,7 @@ class MainActivity : AppCompatActivity() {
                 val needRestart = VirtualDisplayService.state.value.vdRunning &&
                     (privMode != current.privilegeMode || chosenRes.id != current.resolution.id)
                 val modeChanged = chosenMode != current.botMode
+                val touchChanged = chosenTouch != current.touchBackend
                 config.save(
                     current.copy(
                         privilegeMode = privMode,
@@ -439,9 +472,13 @@ class MainActivity : AppCompatActivity() {
                         spawnEmoteEnabled = swSpawnEmote.isChecked,
                         autoLobbySetupEnabled = swAutoLobbySetup.isChecked,
                         throttleGameCpu = swThrottleGameCpu.isChecked,
-                        botMode = chosenMode
+                        botMode = chosenMode,
+                        touchBackend = chosenTouch
                     )
                 )
+                if (touchChanged) {
+                    VirtualDisplayService.instance?.onTouchBackendChanged(chosenTouch)
+                }
                 if (modeChanged) {
                     VirtualDisplayService.instance?.onBotModeChanged(chosenMode)
                 }

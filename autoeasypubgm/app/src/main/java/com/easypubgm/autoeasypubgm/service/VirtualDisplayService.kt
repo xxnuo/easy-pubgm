@@ -16,6 +16,7 @@ import com.easypubgm.autoeasypubgm.AppConfig
 import com.easypubgm.autoeasypubgm.BotMode
 import com.easypubgm.autoeasypubgm.PrivilegeMode
 import com.easypubgm.autoeasypubgm.R
+import com.easypubgm.autoeasypubgm.TouchBackend
 import com.easypubgm.autoeasypubgm.backend.ActiveBackend
 import com.easypubgm.autoeasypubgm.backend.DaemonClient
 import com.easypubgm.autoeasypubgm.backend.PreviewFrame
@@ -325,6 +326,10 @@ class VirtualDisplayService : Service() {
                 if (r.tierError.isNotBlank()) {
                     appendLog("降级记录: ${r.tierError}")
                 }
+                withContext(Dispatchers.IO) {
+                    applyTouchBackendToDaemon(r, settings.touchBackend)
+                }
+                appendLog(describeEffectiveTouchBackend(r, settings.touchBackend))
 
                 // Exempt self and PUBGM from HyperOS SmartPower / freezer
                 val managedPkgs = listOf(packageName, AppConfig.PUBGM_PKG)
@@ -409,7 +414,7 @@ class VirtualDisplayService : Service() {
                         withContext(Dispatchers.IO) {
                             runCatching {
                                 lastLoggedStatus = ""
-                                botEngine.start(r.client, r.width, r.height) { config.load() }
+                                botEngine.start(r.client, r.width, r.height, r.displayId, r.uinputReady) { config.load() }
                                 appendLog("原生托管已启动 (${r.width}x${r.height})")
                             }.onFailure { e ->
                                 appendLog("原生托管启动失败: ${e.message}")
@@ -442,7 +447,7 @@ class VirtualDisplayService : Service() {
                     botEngine.stop()
                 }
                 lastLoggedStatus = ""
-                botEngine.start(r.client, r.width, r.height) { config.load() }
+                botEngine.start(r.client, r.width, r.height, r.displayId, r.uinputReady) { config.load() }
                 appendLog("原生托管已启动 (${r.width}x${r.height})")
                 _state.update { prev ->
                     prev.copy(
@@ -589,6 +594,47 @@ class VirtualDisplayService : Service() {
                 appendLog("已恢复游戏 CPU 亲和性与优先级 (${resp.body.trim()})")
             }
             gameThrottleApplied = false
+        }
+    }
+
+    private fun applyTouchBackendToDaemon(
+        r: com.easypubgm.autoeasypubgm.backend.BackendStartResult,
+        touchBackend: TouchBackend
+    ) {
+        val wantUinput = touchBackend != TouchBackend.INJECT
+        runCatching { r.client.setTouchMode(wantUinput) }
+    }
+
+    private fun describeEffectiveTouchBackend(
+        r: com.easypubgm.autoeasypubgm.backend.BackendStartResult,
+        touchBackend: TouchBackend
+    ): String {
+        val a11yOk = BotAccessibilityService.isConnected()
+        return when (touchBackend) {
+            TouchBackend.AUTO -> when {
+                r.uinputReady -> "触控通道: 内核 uinput 硬件虚拟屏 (-> ${r.actualUniqueId})"
+                a11yOk -> "触控通道: 系统无障碍手势 (display=${r.displayId})"
+                else -> "触控通道: IInputManager 注入 (回退; uinput=${r.uinputError.ifBlank { "不可用" }}, 无障碍未开)"
+            }
+            TouchBackend.UINPUT -> if (r.uinputReady) {
+                "触控通道: 内核 uinput 硬件虚拟屏 (-> ${r.actualUniqueId})"
+            } else {
+                "触控通道: uinput 不可用 (${r.uinputError.ifBlank { "需 Root" }})，已回退 IInputManager 注入"
+            }
+            TouchBackend.A11Y -> if (a11yOk) {
+                "触控通道: 系统无障碍手势 (display=${r.displayId})"
+            } else {
+                "触控通道: 无障碍未开启，暂回退 ${if (r.uinputReady) "uinput" else "IInputManager 注入"}"
+            }
+            TouchBackend.INJECT -> "触控通道: IInputManager 注入 (手动指定)"
+        }
+    }
+
+    fun onTouchBackendChanged(newBackend: TouchBackend) {
+        val r = activeBackend?.result ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            applyTouchBackendToDaemon(r, newBackend)
+            appendLog(describeEffectiveTouchBackend(r, newBackend))
         }
     }
 
@@ -772,7 +818,7 @@ class VirtualDisplayService : Service() {
                     runCatching { botEngine.stop() }
                     val r = backend.result
                     runCatching {
-                        botEngine.start(r.client, r.width, r.height) { config.load() }
+                        botEngine.start(r.client, r.width, r.height, r.displayId, r.uinputReady) { config.load() }
                     }.onFailure { appendLog("看门狗: 重启托管失败: ${it.message}") }
                 }
 
@@ -831,7 +877,7 @@ class VirtualDisplayService : Service() {
                 runCatching { botEngine.stop() }
                 delay(400)
                 runCatching {
-                    botEngine.start(r.client, r.width, r.height) { config.load() }
+                    botEngine.start(r.client, r.width, r.height, r.displayId, r.uinputReady) { config.load() }
                     appendLog("看门狗: 卡死恢复后已重启原生托管")
                 }.onFailure { appendLog("看门狗: 重启托管失败: ${it.message}") }
             }
